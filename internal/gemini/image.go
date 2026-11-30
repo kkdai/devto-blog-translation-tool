@@ -91,21 +91,13 @@ func detectAspectRatio(imageData []byte) string {
 	return closestAspectRatio(cfg.Width, cfg.Height)
 }
 
-func (c *Client) newGenAIClient(ctx context.Context) (*genai.Client, error) {
-	return genai.NewClient(ctx, &genai.ClientConfig{
-		APIKey:      c.apiKey,
-		Backend:     genai.BackendGeminiAPI,
-		HTTPOptions: genai.HTTPOptions{APIVersion: "v1beta"},
-	})
-}
-
 // DetectChineseText uses the Gemini vision model to determine whether an image contains Chinese text
 // and estimate how many Chinese characters appear in it.
 // If the model response cannot be parsed as JSON, it returns Detection{HasChinese: false} without an error.
 func (c *Client) DetectChineseText(ctx context.Context, imageData []byte, mimeType string) (Detection, error) {
-	client, err := c.newGenAIClient(ctx)
+	client, err := c.sdkClient()
 	if err != nil {
-		return Detection{}, fmt.Errorf("failed to create Gemini client: %w", err)
+		return Detection{}, err
 	}
 
 	contents := []*genai.Content{
@@ -126,7 +118,7 @@ func (c *Client) DetectChineseText(ctx context.Context, imageData []byte, mimeTy
 		return Detection{}, fmt.Errorf("failed to detect Chinese text: %w", err)
 	}
 
-	return parseChineseDetectionJSON(resp.Text()), nil
+	return parseChineseDetectionJSON(extractTextParts(resp)), nil
 }
 
 // parseChineseDetectionJSON extracts detection fields from a JSON string.
@@ -160,9 +152,9 @@ func parseChineseDetectionJSON(raw string) Detection {
 // If the model response cannot be parsed as JSON, it conservatively returns
 // Verification{PreservesContent: false}.
 func (c *Client) VerifyTranslatedImage(ctx context.Context, original []byte, originalMIME string, generated []byte, generatedMIME string) (Verification, error) {
-	client, err := c.newGenAIClient(ctx)
+	client, err := c.sdkClient()
 	if err != nil {
-		return Verification{}, fmt.Errorf("failed to create Gemini client: %w", err)
+		return Verification{}, err
 	}
 
 	contents := []*genai.Content{
@@ -184,7 +176,7 @@ func (c *Client) VerifyTranslatedImage(ctx context.Context, original []byte, ori
 		return Verification{}, fmt.Errorf("failed to verify translated image: %w", err)
 	}
 
-	return parseVerificationJSON(resp.Text()), nil
+	return parseVerificationJSON(extractTextParts(resp)), nil
 }
 
 // parseVerificationJSON extracts verification fields from a JSON string.
@@ -216,9 +208,9 @@ func parseVerificationJSON(raw string) Verification {
 
 // TranslateImage uses the configured Gemini image model to recreate an image with Chinese text translated to English.
 func (c *Client) TranslateImage(ctx context.Context, imageData []byte, mimeType string) ([]byte, string, error) {
-	client, err := c.newGenAIClient(ctx)
+	client, err := c.sdkClient()
 	if err != nil {
-		return nil, "", fmt.Errorf("failed to create Gemini client: %w", err)
+		return nil, "", err
 	}
 
 	contents := []*genai.Content{

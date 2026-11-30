@@ -49,7 +49,10 @@ func main() {
 
 	// Initialize clients
 	devtoClient := devto.NewClient(devtoAPIKey)
-	geminiClient := gemini.NewClient(geminiAPIKey)
+	geminiClient, err := gemini.NewClient(ctx, geminiAPIKey)
+	if err != nil {
+		log.Fatalf("❌ Error initializing Gemini client: %v", err)
+	}
 	if geminiTextModel != "" {
 		geminiClient.SetTextModel(geminiTextModel)
 	}
