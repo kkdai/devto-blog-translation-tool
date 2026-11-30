@@ -7,20 +7,48 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 )
 
 const (
-	baseURL        = "https://dev.to/api"
-	userAgent      = "devto-blog-translation-tool/1.0"
-	defaultTimeout = 90 * time.Second
-	maxRetries     = 3
+	defaultBaseURL   = "https://dev.to/api"
+	userAgent        = "devto-blog-translation-tool/1.0"
+	defaultTimeout   = 90 * time.Second
+	maxRetries       = 3
+	defaultPageDelay = 300 * time.Millisecond
 )
 
 // Client represents a Dev.to API client
 type Client struct {
 	apiKey     string
+	baseURL    string
 	httpClient *http.Client
+	pageDelay  time.Duration
+	sleep      func(ctx context.Context, d time.Duration) error
+	now        func() time.Time
+}
+
+// Option configures a Client.
+type Option func(*Client)
+
+// WithBaseURL overrides the Dev.to API base URL (trailing slashes are trimmed).
+func WithBaseURL(rawURL string) Option {
+	return func(c *Client) {
+		if trimmed := strings.TrimRight(strings.TrimSpace(rawURL), "/"); trimmed != "" {
+			c.baseURL = trimmed
+		}
+	}
+}
+
+// WithHTTPClient overrides the HTTP client used for API requests.
+func WithHTTPClient(client *http.Client) Option {
+	return func(c *Client) {
+		if client != nil {
+			c.httpClient = client
+		}
+	}
 }
 
 // Article represents a Dev.to article
@@ -38,13 +66,66 @@ type Article struct {
 }
 
 // NewClient creates a new Dev.to API client
-func NewClient(apiKey string) *Client {
-	return &Client{
-		apiKey: apiKey,
+func NewClient(apiKey string, opts ...Option) *Client {
+	c := &Client{
+		apiKey:  apiKey,
+		baseURL: defaultBaseURL,
 		httpClient: &http.Client{
 			Timeout: defaultTimeout,
 		},
+		pageDelay: defaultPageDelay,
+		now:       time.Now,
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c
+}
+
+func (c *Client) wait(ctx context.Context, d time.Duration) error {
+	if c.sleep != nil {
+		return c.sleep(ctx, d)
+	}
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func (c *Client) currentTime() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+// parseRetryAfter parses a Retry-After header value (either integer seconds or HTTP-date).
+func parseRetryAfter(header string, now time.Time) (time.Duration, bool) {
+	header = strings.TrimSpace(header)
+	if header == "" {
+		return 0, false
+	}
+	if secs, err := strconv.Atoi(header); err == nil {
+		if secs > 0 {
+			return time.Duration(secs) * time.Second, true
+		}
+		return 0, false
+	}
+	if t, err := http.ParseTime(header); err == nil {
+		if d := t.Sub(now); d > 0 {
+			return d, true
+		}
+	}
+	return 0, false
 }
 
 // doWithRetry executes an HTTP request builder with exponential backoff retries on transient errors or timeouts
@@ -71,10 +152,8 @@ func (c *Client) doWithRetry(ctx context.Context, buildReq func() (*http.Request
 			if attempt < maxRetries {
 				backoff := time.Duration(attempt*2) * time.Second
 				fmt.Printf("  ⚠️ Request failed (attempt %d/%d): %v. Retrying in %v...\n", attempt, maxRetries, err, backoff)
-				select {
-				case <-ctx.Done():
-					return nil, nil, ctx.Err()
-				case <-time.After(backoff):
+				if waitErr := c.wait(ctx, backoff); waitErr != nil {
+					return nil, nil, waitErr
 				}
 				continue
 			}
@@ -88,10 +167,8 @@ func (c *Client) doWithRetry(ctx context.Context, buildReq func() (*http.Request
 			if attempt < maxRetries {
 				backoff := time.Duration(attempt*2) * time.Second
 				fmt.Printf("  ⚠️ Reading body failed (attempt %d/%d): %v. Retrying in %v...\n", attempt, maxRetries, readErr, backoff)
-				select {
-				case <-ctx.Done():
-					return nil, nil, ctx.Err()
-				case <-time.After(backoff):
+				if waitErr := c.wait(ctx, backoff); waitErr != nil {
+					return nil, nil, waitErr
 				}
 				continue
 			}
@@ -103,11 +180,12 @@ func (c *Client) doWithRetry(ctx context.Context, buildReq func() (*http.Request
 			lastErr = fmt.Errorf("API request failed with status %d: %s", resp.StatusCode, string(body))
 			if attempt < maxRetries {
 				backoff := time.Duration(attempt*3) * time.Second
+				if ra, ok := parseRetryAfter(resp.Header.Get("Retry-After"), c.currentTime()); ok {
+					backoff = ra
+				}
 				fmt.Printf("  ⚠️ Server returned status %d (attempt %d/%d). Retrying in %v...\n", resp.StatusCode, attempt, maxRetries, backoff)
-				select {
-				case <-ctx.Done():
-					return nil, nil, ctx.Err()
-				case <-time.After(backoff):
+				if waitErr := c.wait(ctx, backoff); waitErr != nil {
+					return nil, nil, waitErr
 				}
 				continue
 			}
@@ -131,7 +209,7 @@ func (c *Client) GetDraftArticles(ctx context.Context) ([]Article, error) {
 	perPage := 30 // Dev.to API default/max per page
 
 	for {
-		url := fmt.Sprintf("%s/articles/me/unpublished?page=%d&per_page=%d", baseURL, page, perPage)
+		url := fmt.Sprintf("%s/articles/me/unpublished?page=%d&per_page=%d", c.baseURL, page, perPage)
 
 		_, body, err := c.doWithRetry(ctx, func() (*http.Request, error) {
 			return http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
@@ -162,10 +240,8 @@ func (c *Client) GetDraftArticles(ctx context.Context) ([]Article, error) {
 		page++
 
 		// Add a delay to respect rate limits
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(300 * time.Millisecond):
+		if err := c.wait(ctx, c.pageDelay); err != nil {
+			return nil, err
 		}
 	}
 
@@ -174,7 +250,7 @@ func (c *Client) GetDraftArticles(ctx context.Context) ([]Article, error) {
 
 // GetAllArticles fetches all articles (published and unpublished)
 func (c *Client) GetAllArticles(ctx context.Context) ([]Article, error) {
-	url := fmt.Sprintf("%s/articles/me/all", baseURL)
+	url := fmt.Sprintf("%s/articles/me/all", c.baseURL)
 
 	_, body, err := c.doWithRetry(ctx, func() (*http.Request, error) {
 		return http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
@@ -207,7 +283,7 @@ type UpdateArticleFields struct {
 // PublishArticle updates an existing draft article with translated content and publishes it
 // This uses PUT /articles/:id to UPDATE the existing article, not create a new one
 func (c *Client) PublishArticle(ctx context.Context, articleID int, title, bodyMarkdown string, tags []string) error {
-	url := fmt.Sprintf("%s/articles/%d", baseURL, articleID)
+	url := fmt.Sprintf("%s/articles/%d", c.baseURL, articleID)
 
 	published := true
 	payload := UpdateArticlePayload{
