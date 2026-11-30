@@ -75,7 +75,11 @@ func main() {
 		if err != nil {
 			log.Fatalf("❌ Error initializing GCS uploader: %v", err)
 		}
-		defer uploader.Close()
+		defer func() {
+			if closeErr := uploader.Close(); closeErr != nil {
+				log.Printf("⚠️  Error closing GCS uploader: %v", closeErr)
+			}
+		}()
 
 		imgProcessor := images.NewProcessor(geminiClient, geminiClient, geminiClient, uploader)
 		if imageMaxChineseCharsRaw != "" {

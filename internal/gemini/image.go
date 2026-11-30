@@ -54,7 +54,7 @@ type aspectRatioOption struct {
 }
 
 var supportedAspectRatios = []aspectRatioOption{
-	{label: "1:1", ratio: 1.0 / 1.0},
+	{label: "1:1", ratio: 1.0},
 	{label: "2:3", ratio: 2.0 / 3.0},
 	{label: "3:2", ratio: 3.0 / 2.0},
 	{label: "3:4", ratio: 3.0 / 4.0},

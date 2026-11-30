@@ -223,9 +223,10 @@ func parseMarkdownImage(s string, start int) (urlSpan, int, bool) {
 			i += 2
 			continue
 		}
-		if s[i] == '[' {
+		switch s[i] {
+		case '[':
 			bracketDepth++
-		} else if s[i] == ']' {
+		case ']':
 			bracketDepth--
 		}
 		i++

@@ -27,28 +27,28 @@ const (
 
 type titleShortenFunc func(ctx context.Context, title string, maxLen int) (string, error)
 
-// fitTitleToLimit ensures title fits within maxLen runes.
-// If title exceeds maxLen, it calls shorten up to maxShortenTitleAttempts times.
-// If shortening fails or still exceeds maxLen, it falls back to word-boundary truncation.
-func fitTitleToLimit(ctx context.Context, title string, maxLen int, shorten titleShortenFunc) (string, titleFitStatus) {
-	if utf8.RuneCountInString(title) <= maxLen {
+// fitTitleToLimit ensures title fits within maxTitleLen runes.
+// If title exceeds maxTitleLen, it calls shorten up to maxShortenTitleAttempts times.
+// If shortening fails or still exceeds maxTitleLen, it falls back to word-boundary truncation.
+func fitTitleToLimit(ctx context.Context, title string, shorten titleShortenFunc) (string, titleFitStatus) {
+	if utf8.RuneCountInString(title) <= maxTitleLen {
 		return title, titleFitUnchanged
 	}
 
 	if shorten != nil {
 		for attempt := 0; attempt < maxShortenTitleAttempts; attempt++ {
-			shortened, err := shorten(ctx, title, maxLen)
+			shortened, err := shorten(ctx, title, maxTitleLen)
 			if err != nil {
 				break
 			}
 			shortened = strings.TrimSpace(shortened)
-			if shortened != "" && utf8.RuneCountInString(shortened) <= maxLen {
+			if shortened != "" && utf8.RuneCountInString(shortened) <= maxTitleLen {
 				return shortened, titleFitShortened
 			}
 		}
 	}
 
-	return utils.TruncateAtWordBoundary(title, maxLen), titleFitTruncated
+	return utils.TruncateAtWordBoundary(title, maxTitleLen), titleFitTruncated
 }
 
 // ArticleClient fetches draft articles and publishes translated updates.
@@ -143,7 +143,7 @@ func (s *Service) TranslateDraftArticles(ctx context.Context) ([]TranslatedArtic
 		}
 		translatedTitle = strings.TrimSpace(translatedTitle)
 		var fitStatus titleFitStatus
-		translatedTitle, fitStatus = fitTitleToLimit(ctx, translatedTitle, maxTitleLen, s.geminiClient.ShortenTitle)
+		translatedTitle, fitStatus = fitTitleToLimit(ctx, translatedTitle, s.geminiClient.ShortenTitle)
 		fmt.Printf("✅\n")
 		fmt.Printf("  Translated Title: %s\n", translatedTitle)
 		switch fitStatus {
