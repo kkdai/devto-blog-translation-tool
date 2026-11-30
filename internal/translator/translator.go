@@ -8,7 +8,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/al03034132/devto-blog-translation-tool/internal/devto"
-	"github.com/al03034132/devto-blog-translation-tool/internal/gemini"
 	"github.com/al03034132/devto-blog-translation-tool/internal/utils"
 )
 
@@ -52,6 +51,19 @@ func fitTitleToLimit(ctx context.Context, title string, maxLen int, shorten titl
 	return utils.TruncateAtWordBoundary(title, maxLen), titleFitTruncated
 }
 
+// ArticleClient fetches draft articles and publishes translated updates.
+type ArticleClient interface {
+	GetDraftArticles(ctx context.Context) ([]devto.Article, error)
+	PublishArticle(ctx context.Context, articleID int, title, bodyMarkdown string, tags []string) error
+}
+
+// TextTranslator translates article titles and markdown content to English.
+type TextTranslator interface {
+	TranslateTitle(ctx context.Context, title string) (string, error)
+	ShortenTitle(ctx context.Context, title string, maxLen int) (string, error)
+	Translate(ctx context.Context, text string) (string, error)
+}
+
 // ImageProcessor detects and replaces images containing Chinese text in markdown.
 type ImageProcessor interface {
 	ProcessMarkdown(ctx context.Context, articleID int, markdown string) string
@@ -59,8 +71,8 @@ type ImageProcessor interface {
 
 // Service handles the translation of Dev.to articles
 type Service struct {
-	devtoClient    *devto.Client
-	geminiClient   *gemini.Client
+	devtoClient    ArticleClient
+	geminiClient   TextTranslator
 	imageProcessor ImageProcessor
 }
 
@@ -76,7 +88,7 @@ type TranslatedArticle struct {
 }
 
 // NewService creates a new translation service
-func NewService(devtoClient *devto.Client, geminiClient *gemini.Client) *Service {
+func NewService(devtoClient ArticleClient, geminiClient TextTranslator) *Service {
 	return &Service{
 		devtoClient:  devtoClient,
 		geminiClient: geminiClient,
