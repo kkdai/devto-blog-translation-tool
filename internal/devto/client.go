@@ -129,13 +129,13 @@ func parseRetryAfter(header string, now time.Time) (time.Duration, bool) {
 }
 
 // doWithRetry executes an HTTP request builder with exponential backoff retries on transient errors or timeouts
-func (c *Client) doWithRetry(ctx context.Context, buildReq func() (*http.Request, error)) (*http.Response, []byte, error) {
+func (c *Client) doWithRetry(ctx context.Context, buildReq func() (*http.Request, error)) ([]byte, error) {
 	var lastErr error
 
 	for attempt := 1; attempt <= maxRetries; attempt++ {
 		req, err := buildReq()
 		if err != nil {
-			return nil, nil, fmt.Errorf("failed to create request: %w", err)
+			return nil, fmt.Errorf("failed to create request: %w", err)
 		}
 
 		req.Header.Set("api-key", c.apiKey)
@@ -147,32 +147,32 @@ func (c *Client) doWithRetry(ctx context.Context, buildReq func() (*http.Request
 		if err != nil {
 			lastErr = fmt.Errorf("failed to execute request: %w", err)
 			if ctx.Err() != nil {
-				return nil, nil, ctx.Err()
+				return nil, ctx.Err()
 			}
 			if attempt < maxRetries {
 				backoff := time.Duration(attempt*2) * time.Second
 				fmt.Printf("  ⚠️ Request failed (attempt %d/%d): %v. Retrying in %v...\n", attempt, maxRetries, err, backoff)
 				if waitErr := c.wait(ctx, backoff); waitErr != nil {
-					return nil, nil, waitErr
+					return nil, waitErr
 				}
 				continue
 			}
-			return nil, nil, lastErr
+			return nil, lastErr
 		}
 
 		body, readErr := io.ReadAll(resp.Body)
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		if readErr != nil {
 			lastErr = fmt.Errorf("failed to read response body: %w", readErr)
 			if attempt < maxRetries {
 				backoff := time.Duration(attempt*2) * time.Second
 				fmt.Printf("  ⚠️ Reading body failed (attempt %d/%d): %v. Retrying in %v...\n", attempt, maxRetries, readErr, backoff)
 				if waitErr := c.wait(ctx, backoff); waitErr != nil {
-					return nil, nil, waitErr
+					return nil, waitErr
 				}
 				continue
 			}
-			return nil, nil, lastErr
+			return nil, lastErr
 		}
 
 		// Retry on 429 Too Many Requests or 5xx server errors
@@ -185,21 +185,21 @@ func (c *Client) doWithRetry(ctx context.Context, buildReq func() (*http.Request
 				}
 				fmt.Printf("  ⚠️ Server returned status %d (attempt %d/%d). Retrying in %v...\n", resp.StatusCode, attempt, maxRetries, backoff)
 				if waitErr := c.wait(ctx, backoff); waitErr != nil {
-					return nil, nil, waitErr
+					return nil, waitErr
 				}
 				continue
 			}
-			return resp, body, lastErr
+			return body, lastErr
 		}
 
 		if resp.StatusCode != http.StatusOK {
-			return resp, body, fmt.Errorf("API request failed with status %d: %s", resp.StatusCode, string(body))
+			return body, fmt.Errorf("API request failed with status %d: %s", resp.StatusCode, string(body))
 		}
 
-		return resp, body, nil
+		return body, nil
 	}
 
-	return nil, nil, lastErr
+	return nil, lastErr
 }
 
 // GetDraftArticles fetches all unpublished (draft) articles with pagination
@@ -211,7 +211,7 @@ func (c *Client) GetDraftArticles(ctx context.Context) ([]Article, error) {
 	for {
 		url := fmt.Sprintf("%s/articles/me/unpublished?page=%d&per_page=%d", c.baseURL, page, perPage)
 
-		_, body, err := c.doWithRetry(ctx, func() (*http.Request, error) {
+		body, err := c.doWithRetry(ctx, func() (*http.Request, error) {
 			return http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		})
 		if err != nil {
@@ -252,7 +252,7 @@ func (c *Client) GetDraftArticles(ctx context.Context) ([]Article, error) {
 func (c *Client) GetAllArticles(ctx context.Context) ([]Article, error) {
 	url := fmt.Sprintf("%s/articles/me/all", c.baseURL)
 
-	_, body, err := c.doWithRetry(ctx, func() (*http.Request, error) {
+	body, err := c.doWithRetry(ctx, func() (*http.Request, error) {
 		return http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	})
 	if err != nil {
@@ -300,7 +300,7 @@ func (c *Client) PublishArticle(ctx context.Context, articleID int, title, bodyM
 		return fmt.Errorf("failed to marshal payload: %w", err)
 	}
 
-	_, _, err = c.doWithRetry(ctx, func() (*http.Request, error) {
+	_, err = c.doWithRetry(ctx, func() (*http.Request, error) {
 		return http.NewRequestWithContext(ctx, http.MethodPut, url, bytes.NewReader(jsonData))
 	})
 	if err != nil {

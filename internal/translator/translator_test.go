@@ -27,7 +27,7 @@ func TestFitTitleToLimit(t *testing.T) {
 	t.Run("within limit returns unchanged without calling shortener", func(t *testing.T) {
 		shortTitle := "[Notes] Concise English Title"
 		calls := 0
-		got, status := fitTitleToLimit(context.Background(), shortTitle, maxTitleLen, func(ctx context.Context, title string, maxLen int) (string, error) {
+		got, status := fitTitleToLimit(context.Background(), shortTitle, func(ctx context.Context, title string, maxLen int) (string, error) {
 			calls++
 			return "should not be called", nil
 		})
@@ -45,7 +45,7 @@ func TestFitTitleToLimit(t *testing.T) {
 	t.Run("shorten succeeds on first attempt", func(t *testing.T) {
 		calls := 0
 		want := "[Notes] Automating External OSS Project Reviews with AI Agents"
-		got, status := fitTitleToLimit(context.Background(), longTitle, maxTitleLen, func(ctx context.Context, title string, maxLen int) (string, error) {
+		got, status := fitTitleToLimit(context.Background(), longTitle, func(ctx context.Context, title string, maxLen int) (string, error) {
 			calls++
 			return "  " + want + "\n", nil
 		})
@@ -63,7 +63,7 @@ func TestFitTitleToLimit(t *testing.T) {
 	t.Run("shorten too long on first attempt succeeds on second attempt", func(t *testing.T) {
 		calls := 0
 		want := "[Notes] Automated AI Workflow to Review External OSS Projects"
-		got, status := fitTitleToLimit(context.Background(), longTitle, maxTitleLen, func(ctx context.Context, title string, maxLen int) (string, error) {
+		got, status := fitTitleToLimit(context.Background(), longTitle, func(ctx context.Context, title string, maxLen int) (string, error) {
 			calls++
 			if calls == 1 {
 				return strings.Repeat("word ", 30), nil
@@ -83,7 +83,7 @@ func TestFitTitleToLimit(t *testing.T) {
 
 	t.Run("shorten still too long after 2 attempts falls back to word boundary", func(t *testing.T) {
 		calls := 0
-		got, status := fitTitleToLimit(context.Background(), longTitle, maxTitleLen, func(ctx context.Context, title string, maxLen int) (string, error) {
+		got, status := fitTitleToLimit(context.Background(), longTitle, func(ctx context.Context, title string, maxLen int) (string, error) {
 			calls++
 			return strings.Repeat("still too long ", 15), nil
 		})
@@ -104,7 +104,7 @@ func TestFitTitleToLimit(t *testing.T) {
 
 	t.Run("shorten error falls back to word boundary", func(t *testing.T) {
 		calls := 0
-		got, status := fitTitleToLimit(context.Background(), longTitle, maxTitleLen, func(ctx context.Context, title string, maxLen int) (string, error) {
+		got, status := fitTitleToLimit(context.Background(), longTitle, func(ctx context.Context, title string, maxLen int) (string, error) {
 			calls++
 			return "", errors.New("api error")
 		})
@@ -122,7 +122,7 @@ func TestFitTitleToLimit(t *testing.T) {
 
 	t.Run("shorten returns blank string falls back to word boundary", func(t *testing.T) {
 		calls := 0
-		got, status := fitTitleToLimit(context.Background(), longTitle, maxTitleLen, func(ctx context.Context, title string, maxLen int) (string, error) {
+		got, status := fitTitleToLimit(context.Background(), longTitle, func(ctx context.Context, title string, maxLen int) (string, error) {
 			calls++
 			return "   \t\n ", nil
 		})
