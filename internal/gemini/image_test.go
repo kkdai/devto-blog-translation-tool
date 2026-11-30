@@ -2,6 +2,7 @@ package gemini
 
 import (
 	"bytes"
+	"context"
 	"image"
 	"image/jpeg"
 	"image/png"
@@ -114,7 +115,10 @@ func TestDetectAspectRatio(t *testing.T) {
 }
 
 func TestClientSetImageSize(t *testing.T) {
-	c := NewClient("test-key")
+	c, err := NewClient(context.Background(), "test-key")
+	if err != nil {
+		t.Fatalf("NewClient unexpected error: %v", err)
+	}
 	if got := c.ImageSize(); got != DefaultImageSize {
 		t.Fatalf("default ImageSize() = %q, want %q", got, DefaultImageSize)
 	}

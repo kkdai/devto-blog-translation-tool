@@ -6,8 +6,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/google/generative-ai-go/genai"
-	"google.golang.org/api/option"
+	"google.golang.org/genai"
 )
 
 const (
@@ -19,22 +18,47 @@ const (
 	DefaultImageSize = "2K"
 )
 
-// Client represents a Gemini API client
+// Client represents a Gemini API client.
+// It holds a single reusable google.golang.org/genai client shared across text and image operations.
 type Client struct {
-	apiKey     string
-	model      string
-	imageModel string
-	imageSize  string
+	genaiClient *genai.Client
+	model       string
+	imageModel  string
+	imageSize   string
 }
 
-// NewClient creates a new Gemini API client
-func NewClient(apiKey string) *Client {
-	return &Client{
-		apiKey:     apiKey,
-		model:      DefaultTextModel,
-		imageModel: DefaultImageModel,
-		imageSize:  DefaultImageSize,
+// NewClient creates a new Gemini API client backed by a single reusable *genai.Client.
+func NewClient(ctx context.Context, apiKey string) (*Client, error) {
+	if strings.TrimSpace(apiKey) == "" {
+		return nil, errors.New("gemini API key must not be empty")
 	}
+
+	return newClientWithConfig(ctx, &genai.ClientConfig{
+		APIKey:      apiKey,
+		Backend:     genai.BackendGeminiAPI,
+		HTTPOptions: genai.HTTPOptions{APIVersion: "v1beta"},
+	})
+}
+
+func newClientWithConfig(ctx context.Context, cfg *genai.ClientConfig) (*Client, error) {
+	genaiClient, err := genai.NewClient(ctx, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create Gemini client: %w", err)
+	}
+
+	return &Client{
+		genaiClient: genaiClient,
+		model:       DefaultTextModel,
+		imageModel:  DefaultImageModel,
+		imageSize:   DefaultImageSize,
+	}, nil
+}
+
+func (c *Client) sdkClient() (*genai.Client, error) {
+	if c == nil || c.genaiClient == nil {
+		return nil, errors.New("gemini client is not initialized")
+	}
+	return c.genaiClient, nil
 }
 
 // SetTextModel overrides the Gemini model used for text translation and image verification.
@@ -97,13 +121,33 @@ func retryOnceOnMaxTokens(attempt func() (result string, retryable bool, err err
 	return result, err
 }
 
-func generateTranslationOnce(ctx context.Context, model *genai.GenerativeModel, prompt, maxTokensErrMsg string) (string, bool, error) {
-	resp, err := model.GenerateContent(ctx, genai.Text(prompt))
-	if err != nil {
-		return "", false, fmt.Errorf("failed to generate translation: %w", err)
+func newTextGenerationConfig(maxOutputTokens int32) *genai.GenerateContentConfig {
+	return &genai.GenerateContentConfig{
+		Temperature:     genai.Ptr[float32](0.3), // Lower temperature for more consistent translations
+		TopP:            genai.Ptr[float32](0.95),
+		TopK:            genai.Ptr[float32](40),
+		MaxOutputTokens: maxOutputTokens,
+	}
+}
+
+// extractTextParts concatenates all non-Thought text parts from the first candidate.
+func extractTextParts(resp *genai.GenerateContentResponse) string {
+	if resp == nil || len(resp.Candidates) == 0 || resp.Candidates[0] == nil || resp.Candidates[0].Content == nil {
+		return ""
 	}
 
-	if len(resp.Candidates) == 0 {
+	var b strings.Builder
+	for _, part := range resp.Candidates[0].Content.Parts {
+		if part == nil || part.Thought || part.Text == "" {
+			continue
+		}
+		b.WriteString(part.Text)
+	}
+	return b.String()
+}
+
+func parseTextResponse(resp *genai.GenerateContentResponse, maxTokensErrMsg string) (string, bool, error) {
+	if resp == nil || len(resp.Candidates) == 0 || resp.Candidates[0] == nil {
 		return "", true, errors.New("no translation generated")
 	}
 
@@ -116,7 +160,7 @@ func generateTranslationOnce(ctx context.Context, model *genai.GenerativeModel, 
 		return "", true, errors.New("no translation generated")
 	}
 
-	translatedText := fmt.Sprintf("%v", cand.Content.Parts[0])
+	translatedText := extractTextParts(resp)
 	if strings.TrimSpace(translatedText) == "" {
 		return "", true, errors.New("no translation generated")
 	}
@@ -124,25 +168,27 @@ func generateTranslationOnce(ctx context.Context, model *genai.GenerativeModel, 
 	return translatedText, false, nil
 }
 
+func (c *Client) generateTranslationOnce(ctx context.Context, prompt string, config *genai.GenerateContentConfig, maxTokensErrMsg string) (string, bool, error) {
+	client, err := c.sdkClient()
+	if err != nil {
+		return "", false, err
+	}
+
+	resp, err := client.Models.GenerateContent(ctx, c.model, genai.Text(prompt), config)
+	if err != nil {
+		return "", false, fmt.Errorf("failed to generate translation: %w", err)
+	}
+
+	return parseTextResponse(resp, maxTokensErrMsg)
+}
+
 // Translate translates text to English using Gemini
 func (c *Client) Translate(ctx context.Context, text string) (string, error) {
-	client, err := genai.NewClient(ctx, option.WithAPIKey(c.apiKey))
-	if err != nil {
-		return "", fmt.Errorf("failed to create Gemini client: %w", err)
-	}
-	defer client.Close()
-
-	model := client.GenerativeModel(c.model)
-
-	// Configure the model for translation
-	model.SetTemperature(0.3) // Lower temperature for more consistent translations
-	model.SetTopP(0.95)
-	model.SetTopK(40)
 	// gemini-4-neon is a thinking model: internal reasoning tokens
 	// count against MaxOutputTokens. Long articles easily exhaust a small
 	// budget, so allow generous headroom. Billing is on tokens actually used,
 	// so a high ceiling has no cost downside.
-	model.SetMaxOutputTokens(65536)
+	config := newTextGenerationConfig(65536)
 
 	prompt := fmt.Sprintf(`Translate the following text to English.
 If the text is already in English, return it as-is.
@@ -155,28 +201,17 @@ Text to translate:
 Translated text:`, text)
 
 	return retryOnceOnMaxTokens(func() (string, bool, error) {
-		return generateTranslationOnce(ctx, model, prompt, "translation truncated: hit MaxOutputTokens (increase the limit or split the content)")
+		return c.generateTranslationOnce(ctx, prompt, config, "translation truncated: hit MaxOutputTokens (increase the limit or split the content)")
 	})
 }
 
 // TranslateTitle translates a title to English
 func (c *Client) TranslateTitle(ctx context.Context, title string) (string, error) {
-	client, err := genai.NewClient(ctx, option.WithAPIKey(c.apiKey))
-	if err != nil {
-		return "", fmt.Errorf("failed to create Gemini client: %w", err)
-	}
-	defer client.Close()
-
-	model := client.GenerativeModel(c.model)
-
-	model.SetTemperature(0.3)
-	model.SetTopP(0.95)
-	model.SetTopK(40)
 	// gemini-4-neon is a thinking model: internal reasoning tokens count
 	// against MaxOutputTokens. Even 4096 can be exhausted by thinking on
 	// short title tasks, truncating the output mid-way, so allow 16384.
 	// Billing is on tokens actually used, so a high ceiling has no cost downside.
-	model.SetMaxOutputTokens(16384)
+	config := newTextGenerationConfig(16384)
 
 	prompt := fmt.Sprintf(`Translate this article title to English.
 If it's already in English, return it as-is.
@@ -188,28 +223,17 @@ Title: %s
 Translated title:`, title)
 
 	return retryOnceOnMaxTokens(func() (string, bool, error) {
-		return generateTranslationOnce(ctx, model, prompt, "title translation truncated: hit MaxOutputTokens (thinking model consumed the token budget)")
+		return c.generateTranslationOnce(ctx, prompt, config, "title translation truncated: hit MaxOutputTokens (thinking model consumed the token budget)")
 	})
 }
 
 // ShortenTitle rewrites an English title so that it fits within maxLen characters.
 func (c *Client) ShortenTitle(ctx context.Context, title string, maxLen int) (string, error) {
-	client, err := genai.NewClient(ctx, option.WithAPIKey(c.apiKey))
-	if err != nil {
-		return "", fmt.Errorf("failed to create Gemini client: %w", err)
-	}
-	defer client.Close()
-
-	model := client.GenerativeModel(c.model)
-
-	model.SetTemperature(0.3)
-	model.SetTopP(0.95)
-	model.SetTopK(40)
 	// gemini-4-neon is a thinking model: internal reasoning tokens count
 	// against MaxOutputTokens. Even 4096 can be exhausted by thinking on
 	// title shortening, so allow 16384. Billing is on tokens actually used,
 	// so a high ceiling has no cost downside.
-	model.SetMaxOutputTokens(16384)
+	config := newTextGenerationConfig(16384)
 
 	prompt := fmt.Sprintf(`Rewrite the following English article title so that it is %d characters or fewer (including spaces and punctuation).
 Preserve any leading bracketed prefix tag (e.g., [Notes], [Tech]) and the key information.
@@ -221,6 +245,6 @@ Title: %s
 Shortened title:`, maxLen, title)
 
 	return retryOnceOnMaxTokens(func() (string, bool, error) {
-		return generateTranslationOnce(ctx, model, prompt, "title shortening truncated: hit MaxOutputTokens (thinking model consumed the token budget)")
+		return c.generateTranslationOnce(ctx, prompt, config, "title shortening truncated: hit MaxOutputTokens (thinking model consumed the token budget)")
 	})
 }
