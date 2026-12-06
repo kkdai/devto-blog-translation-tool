@@ -28,6 +28,9 @@ trap 'rm -f "$out"' EXIT
 go test -race -cover -count=1 ./... 2>&1 | tee "$out"
 [ "${PIPESTATUS[0]}" -eq 0 ] || fail=1
 
+step "P2 targeted (concurrency / cache / upload retry / pipeline order), -race"
+go test -race -count=1 -run 'TestP2_|TestOrderP2_' ./internal/images ./internal/translator || fail=1
+
 step "Coverage (target packages)"
 for pkg in internal/images internal/gemini; do
   line=$(grep -E "/${pkg}[[:space:]]" "$out" | head -1)

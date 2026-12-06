@@ -62,6 +62,8 @@ Variables can be placed in a `.env` file in the project root or exported directl
 | `GEMINI_IMAGE_MODEL` | No | `gemini-3-pro-image` | Gemini model used to generate English versions of images |
 | `GEMINI_IMAGE_SIZE` | No | `2K` | Output resolution for translated images (`1K`, `2K`, or `4K`) |
 | `IMAGE_MAX_CHINESE_CHARS` | No | `120` | Skip redrawing images whose estimated Chinese character count exceeds this threshold (`0` disables the limit) |
+| `IMAGE_CONCURRENCY` | No | `2` | Number of images processed concurrently per article (`1` = sequential) |
+| `IMAGE_CACHE` | No | `1` | Reuse already-uploaded translated images in GCS if the target object exists (`0` disables cache) |
 
 ## Getting API Keys
 
@@ -99,6 +101,8 @@ If `GCS_BUCKET` is not set, image translation is disabled and the tool runs as u
    GEMINI_IMAGE_MODEL=gemini-3-pro-image
    GEMINI_IMAGE_SIZE=2K
    IMAGE_MAX_CHINESE_CHARS=120
+   IMAGE_CONCURRENCY=2
+   IMAGE_CACHE=1
    ```
 
 See [Image Translation](#image-translation) below for the full processing pipeline and tuning tips.
@@ -120,8 +124,8 @@ The tool will:
    - Check if the title is already in English (skip if yes)
    - Translate the title to English using Gemini (shortening it if it exceeds 128 characters)
    - Remove Jekyll/Hugo frontmatter (if present)
-   - *(If `GCS_BUCKET` is set)* Scan and translate images containing Chinese text, upload them to GCS, and replace their URLs
    - Translate the article body to English using Gemini
+   - *(If `GCS_BUCKET` is set)* Scan source images containing Chinese text, translate & upload them to GCS (reusing cached GCS objects when enabled), and replace their URLs in the translated body
    - **UPDATE the existing draft article** with translated content
    - Publish the updated article
 5. Display a summary with statistics:
@@ -264,20 +268,21 @@ If a response still stops at `FinishReasonMaxTokens` (or returns empty content),
 
 ## Image Translation
 
-When `GCS_BUCKET` is configured, each non-English article goes through an image translation pipeline **before** its body text is translated. Each unique image URL is processed in order:
+When `GCS_BUCKET` is configured, each non-English article goes through an image translation pipeline **after** its body text is successfully translated (so failed text translations never waste image generation quota, and the text model cannot corrupt long GCS URLs). Source image URLs are extracted from the original markdown and matched against the translated markdown; if the image count differs, the original image URLs are kept with a warning. Unique images are processed with bounded concurrency (default `2`, configurable via `IMAGE_CONCURRENCY`) and rate limiting:
 
 ```
-Extract URLs ─▶ Download ─▶ Detect Chinese ─▶ Generate English ─▶ Verify (orig vs new) ─▶ Upload GCS & Replace URL
+Extract URLs ─▶ Cache Check (GCS) ─▶ Download ─▶ Detect Chinese ─▶ Generate English ─▶ Verify (orig vs new) ─▶ Upload GCS (with retry) & Replace URL
 ```
 
 1. **Extract image URLs**: Scans markdown `![alt](url)` and HTML `<img src="url">` tags, skipping fenced code blocks, inline code spans, non-`http(s)` URLs, and duplicate URLs.
-2. **Download image**: Downloads with a **30-second timeout**, a **20 MB** size limit, and standard `User-Agent`/`Accept` headers. Supports `image/png`, `image/jpeg`, and `image/webp` (with magic-byte / extension fallback when servers return generic `Content-Type`); `image/gif`, `image/svg+xml`, and tiny images (`< 80px` wide or tall) are gracefully skipped.
-3. **Preprocess & detect Chinese text**: Automatically downscales/compresses oversized images (longest edge > `2048px` or > `4 MB`) before sending inline bytes to Gemini, then asks `GEMINI_TEXT_MODEL` (with structured JSON schema and retries) to check for Chinese characters and estimate the character count:
+2. **GCS cache check**: When `IMAGE_CACHE` is enabled (default `1`), checks whether the target object (`devto-images/<articleID>/<first-16-hex-of-sha256>-en.<ext>`) already exists in GCS via `Object.Attrs`; if found, reuses its public URL directly and skips download, detection, generation, and verification. Set `IMAGE_CACHE=0` to force regeneration.
+3. **Download image**: Downloads with a **30-second timeout**, a **20 MB** size limit, and standard `User-Agent`/`Accept` headers. Supports `image/png`, `image/jpeg`, and `image/webp` (with magic-byte / extension fallback when servers return generic `Content-Type`); `image/gif`, `image/svg+xml`, and tiny images (`< 80px` wide or tall) are gracefully skipped.
+4. **Preprocess & detect Chinese text**: Automatically downscales/compresses oversized images (longest edge > `2048px` or > `4 MB`) before sending inline bytes to Gemini, then asks `GEMINI_TEXT_MODEL` (with structured JSON schema and retries) to check for Chinese characters and estimate the character count:
    - No Chinese text → skipped, keeps original.
    - Estimated Chinese characters exceed `IMAGE_MAX_CHINESE_CHARS` (default `120`; set `0` to disable the limit) → skipped, keeps original.
-4. **Generate English version**: Sends the image to `GEMINI_IMAGE_MODEL` (default `gemini-3-pro-image`) with per-call timeouts, exponential backoff on 429/5xx, WebP/PNG/JPEG aspect ratio detection (`1:1`, `2:3`, `3:2`, `3:4`, `4:3`, `9:16`, `16:9`, or `21:9`), and automatic resolution degradation (`4K → 2K → 1K → default`) if a higher size fails.
-5. **Verify against original (with feedback retry)**: Sends both the original and generated images to `GEMINI_TEXT_MODEL` to verify that no Chinese text remains and all major UI elements, panels, diagrams, and information are preserved. If verification rejects the image, the processor feeds the failure reason back into `GEMINI_IMAGE_MODEL` for **1 regeneration retry**; if it still fails, it keeps the original.
-6. **Upload & replace**: Uploads the verified image to GCS (with a 60-second timeout) at `devto-images/<articleID>/<first-16-hex-of-sha256>-en.<ext>`, replaces all occurrences of the original URL in the markdown with the public GCS URL (`https://storage.googleapis.com/<bucket>/...`), prints a per-article image stats summary, and then proceeds to translate the article body.
+5. **Generate English version**: Sends the image to `GEMINI_IMAGE_MODEL` (default `gemini-3-pro-image`) with per-call timeouts, exponential backoff on 429/5xx, WebP/PNG/JPEG aspect ratio detection (`1:1`, `2:3`, `3:2`, `3:4`, `4:3`, `9:16`, `16:9`, or `21:9`), and automatic resolution degradation (`4K → 2K → 1K → default`) if a higher size fails.
+6. **Verify against original (with feedback retry)**: Sends both the original and generated images to `GEMINI_TEXT_MODEL` to verify that no Chinese text remains and all major UI elements, panels, diagrams, and information are preserved. If verification rejects the image, the processor feeds the failure reason back into `GEMINI_IMAGE_MODEL` for **1 regeneration retry**; if it still fails, it keeps the original.
+7. **Upload & replace**: Uploads the verified image to GCS (with a 60-second timeout and up to **3 attempts** with exponential backoff) at `devto-images/<articleID>/<first-16-hex-of-sha256>-en.<ext>`, replaces the corresponding URLs in the translated markdown with the public GCS URL (`https://storage.googleapis.com/<bucket>/...`), and prints a per-article image stats summary.
 
 Failure on any individual image only prints a warning and keeps the original image URL — it never aborts translation or publishing of the article.
 
@@ -415,9 +420,8 @@ Dev.to rejected the update payload. The most common causes are a title over 128 
 ## Dependencies
 
 - [godotenv](https://github.com/joho/godotenv) - Environment variable management
-- [generative-ai-go](https://github.com/google/generative-ai-go) - Google Gemini AI SDK (text translation and title shortening)
-- [google.golang.org/genai](https://pkg.go.dev/google.golang.org/genai) - Google Gen AI SDK (image Chinese detection, generation, and verification)
-- [cloud.google.com/go/storage](https://pkg.go.dev/cloud.google.com/go/storage) - Google Cloud Storage client (uploading translated images)
+- [google.golang.org/genai](https://pkg.go.dev/google.golang.org/genai) - Google Gen AI SDK (text translation, title shortening, and image Chinese detection, generation, and verification)
+- [cloud.google.com/go/storage](https://pkg.go.dev/cloud.google.com/go/storage) - Google Cloud Storage client (uploading and caching translated images)
 
 ## License
 
