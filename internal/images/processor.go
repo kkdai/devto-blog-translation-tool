@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/al03034132/devto-blog-translation-tool/internal/gemini"
@@ -31,6 +32,15 @@ const (
 	// DefaultMinImageDimension is the minimum width and height (in pixels) required
 	// for an image to be processed; smaller images (icons/badges) are skipped.
 	DefaultMinImageDimension = 80
+	// DefaultConcurrency is the default number of images processed concurrently per article.
+	DefaultConcurrency = 2
+	// DefaultRateLimitInterval is the minimum interval between starting consecutive image tasks
+	// to smooth out burst traffic and reduce 429 rate-limit errors.
+	DefaultRateLimitInterval = 100 * time.Millisecond
+	// DefaultUploadMaxRetries is the maximum total attempts for uploading a translated image.
+	DefaultUploadMaxRetries = 3
+	// DefaultUploadRetryBaseDelay is the initial backoff delay between upload retry attempts.
+	DefaultUploadRetryBaseDelay = 500 * time.Millisecond
 
 	downloadUserAgent = "devto-blog-translation-tool/1.0"
 	downloadAccept    = "image/png,image/jpeg,image/webp,image/*;q=0.8,*/*;q=0.5"
@@ -67,10 +77,18 @@ type Uploader interface {
 	Upload(ctx context.Context, objectName string, data []byte, contentType string) (string, error)
 }
 
+// ObjectChecker is an optional extension of Uploader that checks whether an object
+// already exists in remote storage and resolves its public URL for cache reuse.
+type ObjectChecker interface {
+	Exists(ctx context.Context, objectName string) (bool, error)
+	PublicURL(objectName string) string
+}
+
 // Stats tracks per-article image translation outcomes.
 type Stats struct {
 	Total            int
 	Replaced         int
+	SkippedCached    int
 	SkippedGIF       int
 	SkippedSVG       int
 	SkippedTooSmall  int
@@ -85,7 +103,7 @@ type Stats struct {
 
 // SkippedTotal returns the total number of skipped images across all skip reasons.
 func (s Stats) SkippedTotal() int {
-	return s.SkippedGIF + s.SkippedSVG + s.SkippedTooSmall + s.SkippedNoChinese + s.SkippedTooDense
+	return s.SkippedCached + s.SkippedGIF + s.SkippedSVG + s.SkippedTooSmall + s.SkippedNoChinese + s.SkippedTooDense
 }
 
 // FailedTotal returns the total number of failed images across all failure stages.
@@ -93,32 +111,67 @@ func (s Stats) FailedTotal() int {
 	return s.FailedDownload + s.FailedDetect + s.FailedGenerate + s.FailedVerify + s.FailedUpload
 }
 
-// Processor scans markdown for images, translates those containing Chinese text, and uploads them.
-type Processor struct {
-	httpClient        *http.Client
-	maxBytes          int64
-	maxChineseChars   int
-	minImageDimension int
-	uploadTimeout     time.Duration
-	detector          ChineseDetector
-	translator        ImageTranslator
-	verifier          ImageVerifier
-	uploader          Uploader
-	lastStats         Stats
+// rateLimiter paces concurrent workers by enforcing a minimum interval between task dispatches.
+type rateLimiter struct {
+	mu       sync.Mutex
+	interval time.Duration
+	next     time.Time
 }
 
-// NewProcessor creates a new image Processor with default HTTP timeout and size limit.
+func (r *rateLimiter) reserve(now time.Time) time.Duration {
+	if r == nil || r.interval <= 0 {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.next.IsZero() || !now.Before(r.next) {
+		r.next = now.Add(r.interval)
+		return 0
+	}
+	wait := r.next.Sub(now)
+	r.next = r.next.Add(r.interval)
+	return wait
+}
+
+// Processor scans markdown for images, translates those containing Chinese text, and uploads them.
+type Processor struct {
+	httpClient           *http.Client
+	maxBytes             int64
+	maxChineseChars      int
+	minImageDimension    int
+	uploadTimeout        time.Duration
+	concurrency          int
+	rateLimitInterval    time.Duration
+	cacheEnabled         bool
+	uploadMaxRetries     int
+	uploadRetryBaseDelay time.Duration
+	sleep                func(ctx context.Context, d time.Duration) error
+	detector             ChineseDetector
+	translator           ImageTranslator
+	verifier             ImageVerifier
+	uploader             Uploader
+	mu                   sync.Mutex
+	logMu                sync.Mutex
+	lastStats            Stats
+}
+
+// NewProcessor creates a new image Processor with default HTTP timeout, concurrency, cache, and retry settings.
 func NewProcessor(detector ChineseDetector, translator ImageTranslator, verifier ImageVerifier, uploader Uploader) *Processor {
 	return &Processor{
-		httpClient:        &http.Client{Timeout: DefaultHTTPTimeout},
-		maxBytes:          DefaultMaxImageBytes,
-		maxChineseChars:   DefaultMaxChineseChars,
-		minImageDimension: DefaultMinImageDimension,
-		uploadTimeout:     DefaultUploadTimeout,
-		detector:          detector,
-		translator:        translator,
-		verifier:          verifier,
-		uploader:          uploader,
+		httpClient:           &http.Client{Timeout: DefaultHTTPTimeout},
+		maxBytes:             DefaultMaxImageBytes,
+		maxChineseChars:      DefaultMaxChineseChars,
+		minImageDimension:    DefaultMinImageDimension,
+		uploadTimeout:        DefaultUploadTimeout,
+		concurrency:          DefaultConcurrency,
+		rateLimitInterval:    DefaultRateLimitInterval,
+		cacheEnabled:         true,
+		uploadMaxRetries:     DefaultUploadMaxRetries,
+		uploadRetryBaseDelay: DefaultUploadRetryBaseDelay,
+		detector:             detector,
+		translator:           translator,
+		verifier:             verifier,
+		uploader:             uploader,
 	}
 }
 
@@ -169,140 +222,445 @@ func (p *Processor) WithUploadTimeout(timeout time.Duration) *Processor {
 	return p
 }
 
-// LastStats returns the statistics from the most recent ProcessMarkdown invocation.
+// WithConcurrency overrides the number of images processed concurrently per article (1 = sequential).
+func (p *Processor) WithConcurrency(n int) *Processor {
+	if n >= 1 {
+		p.concurrency = n
+	}
+	return p
+}
+
+// Concurrency returns the configured number of concurrent image workers.
+func (p *Processor) Concurrency() int {
+	if p.concurrency < 1 {
+		return DefaultConcurrency
+	}
+	return p.concurrency
+}
+
+// WithRateLimit overrides the minimum interval between starting consecutive image tasks.
+// Setting interval to 0 disables rate limiting.
+func (p *Processor) WithRateLimit(interval time.Duration) *Processor {
+	if interval >= 0 {
+		p.rateLimitInterval = interval
+	}
+	return p
+}
+
+// WithCacheEnabled enables or disables checking ObjectChecker for already-uploaded images.
+func (p *Processor) WithCacheEnabled(enabled bool) *Processor {
+	p.cacheEnabled = enabled
+	return p
+}
+
+// CacheEnabled reports whether remote object cache reuse is enabled.
+func (p *Processor) CacheEnabled() bool {
+	return p.cacheEnabled
+}
+
+// WithUploadRetry overrides the maximum total upload attempts (>= 1) and initial backoff delay.
+func (p *Processor) WithUploadRetry(maxAttempts int, baseDelay time.Duration) *Processor {
+	if maxAttempts >= 1 {
+		p.uploadMaxRetries = maxAttempts
+	}
+	if baseDelay >= 0 {
+		p.uploadRetryBaseDelay = baseDelay
+	}
+	return p
+}
+
+// WithSleepFunc overrides the sleep function used for rate limiting and upload retry backoff (useful in tests).
+func (p *Processor) WithSleepFunc(fn func(ctx context.Context, d time.Duration) error) *Processor {
+	p.sleep = fn
+	return p
+}
+
+// LastStats returns the statistics from the most recent ProcessMarkdown or ProcessTranslatedMarkdown invocation.
 func (p *Processor) LastStats() Stats {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	return p.lastStats
+}
+
+func (p *Processor) setLastStats(stats Stats) {
+	p.mu.Lock()
+	p.lastStats = stats
+	p.mu.Unlock()
+}
+
+func (p *Processor) logf(format string, args ...any) {
+	p.logMu.Lock()
+	fmt.Printf(format, args...)
+	p.logMu.Unlock()
+}
+
+func (p *Processor) wait(ctx context.Context, d time.Duration) error {
+	if p.sleep != nil {
+		return p.sleep(ctx, d)
+	}
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+type imageOutcome int
+
+const (
+	outcomeNone imageOutcome = iota
+	outcomeReplaced
+	outcomeSkippedCached
+	outcomeSkippedGIF
+	outcomeSkippedSVG
+	outcomeSkippedTooSmall
+	outcomeSkippedNoChinese
+	outcomeSkippedTooDense
+	outcomeFailedDownload
+	outcomeFailedDetect
+	outcomeFailedGenerate
+	outcomeFailedVerify
+	outcomeFailedUpload
+)
+
+type imageResult struct {
+	origURL string
+	newURL  string
+	outcome imageOutcome
 }
 
 // ProcessMarkdown scans markdown for images, detects Chinese text, generates English versions,
 // uploads them via the configured Uploader, and replaces their URLs in the returned markdown.
 // Errors on individual images are logged as warnings and leave the original URL intact.
 func (p *Processor) ProcessMarkdown(ctx context.Context, articleID int, markdown string) string {
-	urls := ExtractImageURLs(markdown)
+	return p.ProcessTranslatedMarkdown(ctx, articleID, markdown, markdown)
+}
+
+// ProcessTranslatedMarkdown extracts source image URLs from originalMarkdown, processes them
+// (with bounded concurrency, rate limiting, and optional cache reuse), and replaces the
+// corresponding image URLs in translatedMarkdown. If the image occurrence count differs between
+// originalMarkdown and translatedMarkdown, it logs a warning and returns translatedMarkdown unchanged.
+func (p *Processor) ProcessTranslatedMarkdown(ctx context.Context, articleID int, originalMarkdown, translatedMarkdown string) string {
+	origSpans := findImageURLSpans(originalMarkdown)
+	urls := ExtractImageURLs(originalMarkdown)
 	stats := Stats{Total: len(urls)}
 	if len(urls) == 0 {
-		p.lastStats = stats
-		return markdown
+		p.setLastStats(stats)
+		return translatedMarkdown
 	}
 
-	replacements := make(map[string]string)
+	transSpans := findImageURLSpans(translatedMarkdown)
+	if len(origSpans) != len(transSpans) {
+		p.logf("  ⚠️  Image count mismatch between original (%d) and translated (%d) markdown; keeping original image URLs\n", len(origSpans), len(transSpans))
+		p.setLastStats(stats)
+		return translatedMarkdown
+	}
 
-	for i, imgURL := range urls {
-		imgStart := time.Now()
-		fmt.Printf("  🖼️  Image %d/%d: %s ... ", i+1, len(urls), imgURL)
+	results := make([]imageResult, len(urls))
+	workers := p.Concurrency()
+	if workers > len(urls) {
+		workers = len(urls)
+	}
 
-		data, mimeType, err := p.downloadImage(ctx, imgURL)
-		if err != nil {
-			switch {
-			case errors.Is(err, errSkipGIF):
-				stats.SkippedGIF++
-				fmt.Println("⏭️  skipped (GIF)")
-			case errors.Is(err, errSkipSVG):
-				stats.SkippedSVG++
-				fmt.Println("⏭️  skipped (SVG)")
-			default:
-				stats.FailedDownload++
-				fmt.Printf("⚠️  download failed (%v), keeping original\n", err)
+	var limiter *rateLimiter
+	if p.rateLimitInterval > 0 {
+		limiter = &rateLimiter{interval: p.rateLimitInterval}
+	}
+
+	if workers <= 1 {
+		for i, imgURL := range urls {
+			if ctx.Err() != nil {
+				break
 			}
-			continue
+			results[i] = p.processOneImage(ctx, articleID, i, len(urls), imgURL, limiter)
 		}
-
-		w, h, hasDims := gemini.DecodeImageDimensions(data)
-		meta := formatImageMeta(w, h, hasDims, len(data), mimeType)
-		if hasDims && p.minImageDimension > 0 && (w < p.minImageDimension || h < p.minImageDimension) {
-			stats.SkippedTooSmall++
-			fmt.Printf("⏭️  skipped (too small: %s)\n", meta)
-			continue
+	} else {
+		jobs := make(chan int, len(urls))
+		for i := range urls {
+			jobs <- i
 		}
+		close(jobs)
 
-		detection, err := p.detector.DetectChineseText(ctx, data, mimeType)
-		if err != nil {
-			stats.FailedDetect++
-			fmt.Printf("⚠️  detection failed [%s] (%v), keeping original\n", meta, err)
-			continue
-		}
-		if !detection.HasChinese {
-			stats.SkippedNoChinese++
-			fmt.Printf("⏭️  no Chinese text [%s]\n", meta)
-			continue
-		}
-		if p.maxChineseChars > 0 && detection.ChineseChars > p.maxChineseChars {
-			stats.SkippedTooDense++
-			fmt.Printf("⏭️  too much text (~%d Chinese chars > %d) [%s], keeping original\n", detection.ChineseChars, p.maxChineseChars, meta)
-			continue
-		}
-
-		translatedData, outMIME, err := p.translator.TranslateImage(ctx, data, mimeType)
-		if err != nil {
-			stats.FailedGenerate++
-			fmt.Printf("⚠️  image generation failed [%s] (%v), keeping original\n", meta, err)
-			continue
-		}
-
-		verification, err := p.verifier.VerifyTranslatedImage(ctx, data, mimeType, translatedData, outMIME)
-		if err != nil {
-			stats.FailedVerify++
-			fmt.Printf("⚠️  verification failed [%s] (%v), keeping original\n", meta, err)
-			continue
-		}
-
-		if verification.HasChineseText || !verification.PreservesContent {
-			feedback := buildVerificationFeedback(verification)
-			fmt.Printf("\n    🔄 verification rejected (%s), retrying image generation once... ", feedback)
-
-			translatedData, outMIME, err = p.translateWithFeedback(ctx, data, mimeType, feedback)
-			if err != nil {
-				stats.FailedGenerate++
-				fmt.Printf("⚠️  retry image generation failed [%s] (%v), keeping original\n", meta, err)
-				continue
-			}
-
-			verification, err = p.verifier.VerifyTranslatedImage(ctx, data, mimeType, translatedData, outMIME)
-			if err != nil {
-				stats.FailedVerify++
-				fmt.Printf("⚠️  retry verification failed [%s] (%v), keeping original\n", meta, err)
-				continue
-			}
-			if verification.HasChineseText {
-				stats.FailedVerify++
-				fmt.Printf("⚠️  generated image still contains Chinese text after retry (%s), keeping original\n", verification.Reason)
-				continue
-			}
-			if !verification.PreservesContent {
-				stats.FailedVerify++
-				reason := verification.Reason
-				if reason == "" {
-					reason = "missing elements"
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for idx := range jobs {
+					if ctx.Err() != nil {
+						return
+					}
+					results[idx] = p.processOneImage(ctx, articleID, idx, len(urls), urls[idx], limiter)
 				}
-				fmt.Printf("⚠️  generated image lost content after retry (%s), keeping original\n", reason)
-				continue
-			}
+			}()
 		}
-
-		objectName := BuildObjectName(articleID, imgURL, outMIME)
-		uploadCtx := ctx
-		var cancelUpload context.CancelFunc
-		if p.uploadTimeout > 0 {
-			uploadCtx, cancelUpload = context.WithTimeout(ctx, p.uploadTimeout)
-		}
-		newURL, err := p.uploader.Upload(uploadCtx, objectName, translatedData, outMIME)
-		if cancelUpload != nil {
-			cancelUpload()
-		}
-		if err != nil {
-			stats.FailedUpload++
-			fmt.Printf("⚠️  upload failed [%s] (%v), keeping original\n", meta, err)
-			continue
-		}
-
-		replacements[imgURL] = newURL
-		stats.Replaced++
-		fmt.Printf("✅ replaced [%s, %v]\n", meta, time.Since(imgStart).Round(time.Millisecond))
+		wg.Wait()
 	}
 
-	p.lastStats = stats
+	// Aggregate stats and build replacements deterministically in source URL order.
+	replacements := make(map[string]string, len(urls))
+	for _, res := range results {
+		switch res.outcome {
+		case outcomeReplaced:
+			stats.Replaced++
+			replacements[res.origURL] = res.newURL
+		case outcomeSkippedCached:
+			stats.SkippedCached++
+			replacements[res.origURL] = res.newURL
+		case outcomeSkippedGIF:
+			stats.SkippedGIF++
+		case outcomeSkippedSVG:
+			stats.SkippedSVG++
+		case outcomeSkippedTooSmall:
+			stats.SkippedTooSmall++
+		case outcomeSkippedNoChinese:
+			stats.SkippedNoChinese++
+		case outcomeSkippedTooDense:
+			stats.SkippedTooDense++
+		case outcomeFailedDownload:
+			stats.FailedDownload++
+		case outcomeFailedDetect:
+			stats.FailedDetect++
+		case outcomeFailedGenerate:
+			stats.FailedGenerate++
+		case outcomeFailedVerify:
+			stats.FailedVerify++
+		case outcomeFailedUpload:
+			stats.FailedUpload++
+		}
+	}
+
+	p.setLastStats(stats)
+	p.logMu.Lock()
 	printImageStatsSummary(stats)
-	return ReplaceImageURLs(markdown, replacements)
+	p.logMu.Unlock()
+
+	replaced, ok := ReplaceImageURLsAligned(originalMarkdown, translatedMarkdown, replacements)
+	if !ok {
+		p.logf("  ⚠️  Image count mismatch between original and translated markdown; keeping original image URLs\n")
+		return translatedMarkdown
+	}
+	return replaced
+}
+
+func (p *Processor) processOneImage(ctx context.Context, articleID, idx, total int, imgURL string, limiter *rateLimiter) imageResult {
+	imgStart := time.Now()
+	prefix := fmt.Sprintf("  🖼️  Image %d/%d: %s ... ", idx+1, total, imgURL)
+
+	if err := ctx.Err(); err != nil {
+		return imageResult{origURL: imgURL}
+	}
+
+	// Check remote object cache before rate-limiting/downloading/calling Gemini.
+	if cachedURL, hit := p.checkCache(ctx, articleID, imgURL); hit {
+		p.logf("%s♻️  cached (reusing %s)\n", prefix, cachedURL)
+		return imageResult{
+			origURL: imgURL,
+			newURL:  cachedURL,
+			outcome: outcomeSkippedCached,
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return imageResult{origURL: imgURL}
+	}
+
+	if waitDur := limiter.reserve(time.Now()); waitDur > 0 {
+		if err := p.wait(ctx, waitDur); err != nil {
+			return imageResult{origURL: imgURL}
+		}
+	}
+
+	data, mimeType, err := p.downloadImage(ctx, imgURL)
+	if err != nil {
+		if ctx.Err() != nil {
+			p.logf("%s⚠️  canceled during download, keeping original\n", prefix)
+			return imageResult{origURL: imgURL, outcome: outcomeFailedDownload}
+		}
+		switch {
+		case errors.Is(err, errSkipGIF):
+			p.logf("%s⏭️  skipped (GIF)\n", prefix)
+			return imageResult{origURL: imgURL, outcome: outcomeSkippedGIF}
+		case errors.Is(err, errSkipSVG):
+			p.logf("%s⏭️  skipped (SVG)\n", prefix)
+			return imageResult{origURL: imgURL, outcome: outcomeSkippedSVG}
+		default:
+			p.logf("%s⚠️  download failed (%v), keeping original\n", prefix, err)
+			return imageResult{origURL: imgURL, outcome: outcomeFailedDownload}
+		}
+	}
+
+	w, h, hasDims := gemini.DecodeImageDimensions(data)
+	meta := formatImageMeta(w, h, hasDims, len(data), mimeType)
+	if hasDims && p.minImageDimension > 0 && (w < p.minImageDimension || h < p.minImageDimension) {
+		p.logf("%s⏭️  skipped (too small: %s)\n", prefix, meta)
+		return imageResult{origURL: imgURL, outcome: outcomeSkippedTooSmall}
+	}
+
+	detection, err := p.detector.DetectChineseText(ctx, data, mimeType)
+	if err != nil {
+		p.logf("%s⚠️  detection failed [%s] (%v), keeping original\n", prefix, meta, err)
+		return imageResult{origURL: imgURL, outcome: outcomeFailedDetect}
+	}
+	if !detection.HasChinese {
+		p.logf("%s⏭️  no Chinese text [%s]\n", prefix, meta)
+		return imageResult{origURL: imgURL, outcome: outcomeSkippedNoChinese}
+	}
+	if p.maxChineseChars > 0 && detection.ChineseChars > p.maxChineseChars {
+		p.logf("%s⏭️  too much text (~%d Chinese chars > %d) [%s], keeping original\n", prefix, detection.ChineseChars, p.maxChineseChars, meta)
+		return imageResult{origURL: imgURL, outcome: outcomeSkippedTooDense}
+	}
+
+	translatedData, outMIME, err := p.translator.TranslateImage(ctx, data, mimeType)
+	if err != nil {
+		p.logf("%s⚠️  image generation failed [%s] (%v), keeping original\n", prefix, meta, err)
+		return imageResult{origURL: imgURL, outcome: outcomeFailedGenerate}
+	}
+
+	verification, err := p.verifier.VerifyTranslatedImage(ctx, data, mimeType, translatedData, outMIME)
+	if err != nil {
+		p.logf("%s⚠️  verification failed [%s] (%v), keeping original\n", prefix, meta, err)
+		return imageResult{origURL: imgURL, outcome: outcomeFailedVerify}
+	}
+
+	if verification.HasChineseText || !verification.PreservesContent {
+		feedback := buildVerificationFeedback(verification)
+		p.logf("%s🔄 verification rejected (%s), retrying image generation once...\n", prefix, feedback)
+
+		translatedData, outMIME, err = p.translateWithFeedback(ctx, data, mimeType, feedback)
+		if err != nil {
+			p.logf("%s⚠️  retry image generation failed [%s] (%v), keeping original\n", prefix, meta, err)
+			return imageResult{origURL: imgURL, outcome: outcomeFailedGenerate}
+		}
+
+		verification, err = p.verifier.VerifyTranslatedImage(ctx, data, mimeType, translatedData, outMIME)
+		if err != nil {
+			p.logf("%s⚠️  retry verification failed [%s] (%v), keeping original\n", prefix, meta, err)
+			return imageResult{origURL: imgURL, outcome: outcomeFailedVerify}
+		}
+		if verification.HasChineseText {
+			p.logf("%s⚠️  generated image still contains Chinese text after retry (%s), keeping original\n", prefix, verification.Reason)
+			return imageResult{origURL: imgURL, outcome: outcomeFailedVerify}
+		}
+		if !verification.PreservesContent {
+			reason := verification.Reason
+			if reason == "" {
+				reason = "missing elements"
+			}
+			p.logf("%s⚠️  generated image lost content after retry (%s), keeping original\n", prefix, reason)
+			return imageResult{origURL: imgURL, outcome: outcomeFailedVerify}
+		}
+	}
+
+	objectName := BuildObjectName(articleID, imgURL, outMIME)
+	newURL, err := p.uploadWithRetry(ctx, prefix, objectName, translatedData, outMIME)
+	if err != nil {
+		p.logf("%s⚠️  upload failed [%s] (%v), keeping original\n", prefix, meta, err)
+		return imageResult{origURL: imgURL, outcome: outcomeFailedUpload}
+	}
+
+	p.logf("%s✅ replaced [%s, %v]\n", prefix, meta, time.Since(imgStart).Round(time.Millisecond))
+	return imageResult{
+		origURL: imgURL,
+		newURL:  newURL,
+		outcome: outcomeReplaced,
+	}
+}
+
+func (p *Processor) checkCache(ctx context.Context, articleID int, imgURL string) (string, bool) {
+	if !p.cacheEnabled || p.uploader == nil {
+		return "", false
+	}
+	checker, ok := p.uploader.(ObjectChecker)
+	if !ok {
+		return "", false
+	}
+
+	extMIME := mimeFromURL(imgURL)
+	if extMIME == "image/gif" || extMIME == "image/svg+xml" {
+		return "", false
+	}
+
+	candidates := make([]string, 0, 3)
+	addCandidate := func(mimeType string) {
+		objName := BuildObjectName(articleID, imgURL, mimeType)
+		for _, existing := range candidates {
+			if existing == objName {
+				return
+			}
+		}
+		candidates = append(candidates, objName)
+	}
+	if extMIME == "image/png" || extMIME == "image/jpeg" || extMIME == "image/webp" {
+		addCandidate(extMIME)
+	}
+	addCandidate("image/png")
+	addCandidate("image/jpeg")
+	addCandidate("image/webp")
+
+	for _, objName := range candidates {
+		if ctx.Err() != nil {
+			return "", false
+		}
+		checkCtx := ctx
+		var cancel context.CancelFunc
+		if p.uploadTimeout > 0 {
+			checkCtx, cancel = context.WithTimeout(ctx, p.uploadTimeout)
+		}
+		exists, err := checker.Exists(checkCtx, objName)
+		if cancel != nil {
+			cancel()
+		}
+		if err != nil {
+			// Cache lookup errors are non-fatal; fall through to normal processing.
+			return "", false
+		}
+		if exists {
+			return checker.PublicURL(objName), true
+		}
+	}
+	return "", false
+}
+
+func (p *Processor) uploadWithRetry(ctx context.Context, logPrefix, objectName string, data []byte, contentType string) (string, error) {
+	maxAttempts := p.uploadMaxRetries
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+
+	var lastErr error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		uploadCtx := ctx
+		var cancel context.CancelFunc
+		if p.uploadTimeout > 0 {
+			uploadCtx, cancel = context.WithTimeout(ctx, p.uploadTimeout)
+		}
+		newURL, err := p.uploader.Upload(uploadCtx, objectName, data, contentType)
+		if cancel != nil {
+			cancel()
+		}
+		if err == nil {
+			return newURL, nil
+		}
+		lastErr = err
+		if attempt >= maxAttempts || ctx.Err() != nil {
+			break
+		}
+		delay := p.uploadRetryBaseDelay << (attempt - 1)
+		p.logf("%s🔄 upload attempt %d/%d failed (%v), retrying in %v...\n", logPrefix, attempt, maxAttempts, err, delay.Round(time.Millisecond))
+		if waitErr := p.wait(ctx, delay); waitErr != nil {
+			return "", waitErr
+		}
+	}
+	return "", lastErr
 }
 
 func (p *Processor) translateWithFeedback(ctx context.Context, imageData []byte, mimeType, feedback string) ([]byte, string, error) {
@@ -338,9 +696,9 @@ func formatImageMeta(w, h int, hasDims bool, byteLen int, mimeType string) strin
 }
 
 func printImageStatsSummary(s Stats) {
-	fmt.Printf("  📊 Images summary: total=%d, replaced=%d, skipped=%d (no-chinese=%d, too-dense=%d, small=%d, gif=%d, svg=%d), failed=%d (download=%d, detect=%d, generate=%d, verify=%d, upload=%d)\n",
+	fmt.Printf("  📊 Images summary: total=%d, replaced=%d, skipped=%d (cached=%d, no-chinese=%d, too-dense=%d, small=%d, gif=%d, svg=%d), failed=%d (download=%d, detect=%d, generate=%d, verify=%d, upload=%d)\n",
 		s.Total, s.Replaced,
-		s.SkippedTotal(), s.SkippedNoChinese, s.SkippedTooDense, s.SkippedTooSmall, s.SkippedGIF, s.SkippedSVG,
+		s.SkippedTotal(), s.SkippedCached, s.SkippedNoChinese, s.SkippedTooDense, s.SkippedTooSmall, s.SkippedGIF, s.SkippedSVG,
 		s.FailedTotal(), s.FailedDownload, s.FailedDetect, s.FailedGenerate, s.FailedVerify, s.FailedUpload,
 	)
 }

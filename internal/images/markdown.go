@@ -30,6 +30,20 @@ func ExtractImageURLs(markdown string) []string {
 	return urls
 }
 
+// ExtractImageURLOccurrences extracts all http/https image URLs in order of appearance
+// (including duplicates), skipping fenced code blocks and inline code spans.
+func ExtractImageURLOccurrences(markdown string) []string {
+	spans := findImageURLSpans(markdown)
+	if len(spans) == 0 {
+		return nil
+	}
+	urls := make([]string, len(spans))
+	for i, s := range spans {
+		urls[i] = s.url
+	}
+	return urls
+}
+
 // ReplaceImageURLs replaces image URLs found in markdown and HTML <img> tags outside code blocks.
 func ReplaceImageURLs(markdown string, replacements map[string]string) string {
 	if len(replacements) == 0 {
@@ -58,6 +72,45 @@ func ReplaceImageURLs(markdown string, replacements map[string]string) string {
 	}
 	b.WriteString(markdown[last:])
 	return b.String()
+}
+
+// ReplaceImageURLsAligned replaces image URLs in translatedMarkdown by aligning image
+// occurrences positionally with originalMarkdown. This handles cases where a text translation
+// model slightly alters an image URL while keeping the same number and order of images.
+// If the number of image occurrences differs between originalMarkdown and translatedMarkdown,
+// it returns translatedMarkdown unchanged and ok=false.
+func ReplaceImageURLsAligned(originalMarkdown, translatedMarkdown string, replacements map[string]string) (string, bool) {
+	origSpans := findImageURLSpans(originalMarkdown)
+	transSpans := findImageURLSpans(translatedMarkdown)
+	if len(origSpans) != len(transSpans) {
+		return translatedMarkdown, false
+	}
+	if len(replacements) == 0 || len(transSpans) == 0 {
+		return translatedMarkdown, true
+	}
+
+	var b strings.Builder
+	b.Grow(len(translatedMarkdown))
+	last := 0
+	replaced := false
+	for i, ts := range transSpans {
+		newURL, ok := replacements[origSpans[i].url]
+		if !ok {
+			newURL, ok = replacements[ts.url]
+		}
+		if !ok {
+			continue
+		}
+		b.WriteString(translatedMarkdown[last:ts.start])
+		b.WriteString(newURL)
+		last = ts.end
+		replaced = true
+	}
+	if !replaced {
+		return translatedMarkdown, true
+	}
+	b.WriteString(translatedMarkdown[last:])
+	return b.String(), true
 }
 
 func isHTTPURL(u string) bool {

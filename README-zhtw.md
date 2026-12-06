@@ -62,6 +62,8 @@ GEMINI_API_KEY=your_gemini_api_key_here
 | `GEMINI_IMAGE_MODEL` | 否 | `gemini-3-pro-image` | 用於生成英文版圖片的 Gemini 圖片模型 |
 | `GEMINI_IMAGE_SIZE` | 否 | `2K` | 翻譯後圖片的輸出解析度（可選 `1K`、`2K` 或 `4K`） |
 | `IMAGE_MAX_CHINESE_CHARS` | 否 | `120` | 估計中文字數超過此門檻的圖片直接跳過重畫（設為 `0` 代表不設上限） |
+| `IMAGE_CONCURRENCY` | 否 | `2` | 每篇文章同時處理的圖片數量（設為 `1` 代表循序處理） |
+| `IMAGE_CACHE` | 否 | `1` | 若 GCS 目標物件已存在則直接沿用快取網址，跳過重新偵測與生成（設為 `0` 可關閉） |
 
 ## 取得 API 金鑰
 
@@ -99,6 +101,8 @@ GEMINI_API_KEY=your_gemini_api_key_here
    GEMINI_IMAGE_MODEL=gemini-3-pro-image
    GEMINI_IMAGE_SIZE=2K
    IMAGE_MAX_CHINESE_CHARS=120
+   IMAGE_CONCURRENCY=2
+   IMAGE_CACHE=1
    ```
 
 完整的處理流程與門檻調整建議請見下方[圖片翻譯](#圖片翻譯)章節。
@@ -120,8 +124,8 @@ go run ./cmd/translator
    - 檢查標題是否已經是英文（是的話跳過）
    - 使用 Gemini 翻譯標題（若超過 128 字元會自動縮短）
    - 移除 Jekyll/Hugo frontmatter（若有）
-   - *（僅設定 `GCS_BUCKET` 時）* 掃描並翻譯含中文的圖片、上傳至 GCS 並替換文章內的圖片網址
    - 使用 Gemini 把內文翻譯成英文
+   - *（僅設定 `GCS_BUCKET` 時）* 掃描原文中含中文的圖片、翻譯並上傳至 GCS（啟用快取時直接沿用既有物件），並將譯文中的對應圖片網址替換為公開網址
    - **更新原本那篇草稿**，寫入翻譯後的內容
    - 發布更新後的文章
 5. 顯示統計摘要：
@@ -264,20 +268,21 @@ Gemini 4 Neon（`gemini-4-neon`）是 thinking model：模型內部推理所用�
 
 ## 圖片翻譯
 
-設定 `GCS_BUCKET` 後，每篇非英文文章會在**翻譯內文之前**執行圖片翻譯流程，依序處理每張不重複的圖片：
+設定 `GCS_BUCKET` 後，每篇非英文文章會在**內文翻譯成功之後**才執行圖片翻譯流程（避免內文翻譯失敗白花生圖費用，也避免文字模型改壞長 GCS 網址）。程式會從原文擷取圖片網址，並依出現順序與數量比對譯文後再替換；若譯文中的圖片數量與原文不符，會印出警告並保留原圖。多張圖片會以受控併發（預設 `2`，可透過 `IMAGE_CONCURRENCY` 調整）搭配 rate limiter 處理：
 
 ```
-擷取網址 ─▶ 下載圖片 ─▶ 偵測中文 ─▶ 生成英文版 ─▶ 原圖與新圖比對驗證 ─▶ 上傳 GCS 並替換網址
+擷取網址 ─▶ GCS 快取檢查 ─▶ 下載圖片 ─▶ 偵測中文 ─▶ 生成英文版 ─▶ 原圖與新圖比對驗證 ─▶ 上傳 GCS（含重試）並替換網址
 ```
 
 1. **擷取圖片網址**：掃描 markdown 的 `![alt](url)` 與 HTML 的 `<img src="url">`，自動跳過 fenced code block、inline code、非 `http(s)` 網址與重複網址。
-2. **下載圖片**：套用 **30 秒逾時**、**20 MB** 檔案上限與標準 `User-Agent`/`Accept` 標頭，支援 `image/png`、`image/jpeg`、`image/webp`（若伺服器未回傳正確 `Content-Type` 會自動以 magic bytes 與副檔名推斷）；`image/gif`、`image/svg+xml` 以及過小圖片（寬或高 `< 80px`）會優雅跳過。
-3. **預處理與偵測中文**：先將超大尺寸或過大檔案的圖片縮圖壓縮（長邊上限 `2048px`、單張上限 `4 MB`）以避免超過 Gemini inline payload 限制，再送給文字模型（`GEMINI_TEXT_MODEL`，搭配結構化 JSON schema 與重試）判斷是否含中文並估計中文字數：
+2. **GCS 快取檢查**：預設啟用（`IMAGE_CACHE=1`），透過 `Object.Attrs` 檢查目標物件（`devto-images/<articleID>/<sha256前16碼>-en.<ext>`）是否已存在於 GCS；若存在則直接沿用公開網址，跳過下載、偵測、生成與驗證。設為 `IMAGE_CACHE=0` 可強制重新處理。
+3. **下載圖片**：套用 **30 秒逾時**、**20 MB** 檔案上限與標準 `User-Agent`/`Accept` 標頭，支援 `image/png`、`image/jpeg`、`image/webp`（若伺服器未回傳正確 `Content-Type` 會自動以 magic bytes 與副檔名推斷）；`image/gif`、`image/svg+xml` 以及過小圖片（寬或高 `< 80px`）會優雅跳過。
+4. **預處理與偵測中文**：先將超大尺寸或過大檔案的圖片縮圖壓縮（長邊上限 `2048px`、單張上限 `4 MB`）以避免超過 Gemini inline payload 限制，再送給文字模型（`GEMINI_TEXT_MODEL`，搭配結構化 JSON schema 與重試）判斷是否含中文並估計中文字數：
    - 不含中文 → 跳過，保留原圖。
    - 估計中文字數超過 `IMAGE_MAX_CHINESE_CHARS`（預設 `120`；設為 `0` 代表不設上限）→ 跳過，保留原圖。
-4. **生成英文版圖片**：交由圖片模型（`GEMINI_IMAGE_MODEL`，預設 `gemini-3-pro-image`）處理，內建 per-call timeout、429/5xx 指數退避重試、PNG/JPEG/WebP 長寬比偵測（`1:1`、`2:3`、`3:2`、`3:4`、`4:3`、`9:16`、`16:9`、`21:9`），以及解析度自動降級（`4K → 2K → 1K → 省略`）。
-5. **原圖與新圖比對驗證（含回饋重試）**：將原圖與生成圖一併交給文字模型（`GEMINI_TEXT_MODEL`）檢查，確認已無中文且保留所有主要 UI 元素、面板、圖表與資訊；若首次驗證未通過，會把失敗原因回饋給圖片模型**自動重試生成 1 次**，仍未通過才保留原圖。
-6. **上傳 GCS 並替換網址**：上傳至 GCS（附 60 秒逾時）路徑 `devto-images/<articleID>/<sha256前16碼>-en.<ext>`，將文章內的原網址替換為公開網址（`https://storage.googleapis.com/<bucket>/...`），印出本篇圖片處理統計摘要，接著再進行內文翻譯。
+5. **生成英文版圖片**：交由圖片模型（`GEMINI_IMAGE_MODEL`，預設 `gemini-3-pro-image`）處理，內建 per-call timeout、429/5xx 指數退避重試、PNG/JPEG/WebP 長寬比偵測（`1:1`、`2:3`、`3:2`、`3:4`、`4:3`、`9:16`、`16:9`、`21:9`），以及解析度自動降級（`4K → 2K → 1K → 省略`）。
+6. **原圖與新圖比對驗證（含回饋重試）**：將原圖與生成圖一併交給文字模型（`GEMINI_TEXT_MODEL`）檢查，確認已無中文且保留所有主要 UI 元素、面板、圖表與資訊；若首次驗證未通過，會把失敗原因回饋給圖片模型**自動重試生成 1 次**，仍未通過才保留原圖。
+7. **上傳 GCS 並替換網址**：上傳至 GCS（附 60 秒逾時與最多 **3 次**指數退避重試）路徑 `devto-images/<articleID>/<sha256前16碼>-en.<ext>`，將譯文中的對應網址替換為公開網址（`https://storage.googleapis.com/<bucket>/...`），並印出本篇圖片處理統計摘要。
 
 任何單張圖片處理失敗時，程式只會印出警告並保留原圖，不會中斷整篇文章的翻譯與發布。
 
@@ -415,9 +420,8 @@ Dev.to 拒絕了這次的更新內容。最常見的原因是標題超過 128 �
 ## 相依套件
 
 - [godotenv](https://github.com/joho/godotenv) — 環境變數管理
-- [generative-ai-go](https://github.com/google/generative-ai-go) — Google Gemini AI SDK（文字翻譯與標題縮短）
-- [google.golang.org/genai](https://pkg.go.dev/google.golang.org/genai) — Google Gen AI SDK（圖片中文偵測、生成與驗證）
-- [cloud.google.com/go/storage](https://pkg.go.dev/cloud.google.com/go/storage) — Google Cloud Storage client（上傳翻譯後圖片）
+- [google.golang.org/genai](https://pkg.go.dev/google.golang.org/genai) — Google Gen AI SDK（文字翻譯、標題縮短與圖片中文偵測、生成、驗證）
+- [cloud.google.com/go/storage](https://pkg.go.dev/cloud.google.com/go/storage) — Google Cloud Storage client（上傳與快取翻譯後圖片）
 
 ## 授權
 

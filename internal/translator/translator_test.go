@@ -320,7 +320,7 @@ func TestTranslateDraftArticles(t *testing.T) {
 		}
 	})
 
-	t.Run("image processor runs on stripped markdown before body translation", func(t *testing.T) {
+	t.Run("image processor runs after body translation and replaces URL in published body", func(t *testing.T) {
 		articles := &mockArticleClient{
 			drafts: []devto.Article{
 				{
@@ -360,8 +360,8 @@ func TestTranslateDraftArticles(t *testing.T) {
 		if strings.Contains(imgProc.calls[0].markdown, "---") {
 			t.Errorf("expected frontmatter to be removed before image processing, got %q", imgProc.calls[0].markdown)
 		}
-		if len(tr.translatedBodies) != 1 || !strings.Contains(tr.translatedBodies[0], "https://gcs.example/en.png") {
-			t.Errorf("Translate did not receive image-processed markdown: %v", tr.translatedBodies)
+		if len(tr.translatedBodies) != 1 || !strings.Contains(tr.translatedBodies[0], "https://old.example/cn.png") {
+			t.Errorf("Translate should receive original markdown before image processing: %v", tr.translatedBodies)
 		}
 		if len(got) != 1 || !strings.Contains(got[0].TranslatedBody, "https://gcs.example/en.png") {
 			t.Errorf("published body missing replaced image URL: %+v", got)

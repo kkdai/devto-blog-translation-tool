@@ -27,10 +27,14 @@ func main() {
 	devtoAPIKey := os.Getenv("DEVTO_API_KEY")
 	geminiAPIKey := os.Getenv("GEMINI_API_KEY")
 	gcsBucket := strings.TrimSpace(os.Getenv("GCS_BUCKET"))
-	geminiTextModel := strings.TrimSpace(os.Getenv("GEMINI_TEXT_MODEL"))
-	geminiImageModel := strings.TrimSpace(os.Getenv("GEMINI_IMAGE_MODEL"))
+	geminiTextModelRaw, hasTextModelEnv := os.LookupEnv("GEMINI_TEXT_MODEL")
+	geminiTextModel := strings.TrimSpace(geminiTextModelRaw)
+	geminiImageModelRaw, hasImageModelEnv := os.LookupEnv("GEMINI_IMAGE_MODEL")
+	geminiImageModel := strings.TrimSpace(geminiImageModelRaw)
 	geminiImageSize := strings.TrimSpace(os.Getenv("GEMINI_IMAGE_SIZE"))
 	imageMaxChineseCharsRaw := strings.TrimSpace(os.Getenv("IMAGE_MAX_CHINESE_CHARS"))
+	imageConcurrencyRaw := strings.TrimSpace(os.Getenv("IMAGE_CONCURRENCY"))
+	imageCacheRaw := strings.TrimSpace(os.Getenv("IMAGE_CACHE"))
 
 	// Validate API keys
 	if devtoAPIKey == "" {
@@ -53,8 +57,17 @@ func main() {
 	if err != nil {
 		log.Fatalf("❌ Error initializing Gemini client: %v", err)
 	}
+	if hasTextModelEnv && geminiTextModel == "" {
+		fmt.Printf("⚠️  GEMINI_TEXT_MODEL is set to an empty value, using default %s\n", gemini.DefaultTextModel)
+	}
 	if geminiTextModel != "" {
 		geminiClient.SetTextModel(geminiTextModel)
+	}
+	if warn := validateModelName("GEMINI_TEXT_MODEL", geminiClient.TextModel(), gemini.DefaultTextModel); warn != "" {
+		fmt.Printf("⚠️  %s\n", warn)
+	}
+	if hasImageModelEnv && geminiImageModel == "" && gcsBucket != "" {
+		fmt.Printf("⚠️  GEMINI_IMAGE_MODEL is set to an empty value, using default %s\n", gemini.DefaultImageModel)
 	}
 	if geminiImageModel != "" {
 		geminiClient.SetImageModel(geminiImageModel)
@@ -71,6 +84,10 @@ func main() {
 
 	// Initialize optional image translation (enabled when GCS_BUCKET is set)
 	if gcsBucket != "" {
+		if warn := validateModelName("GEMINI_IMAGE_MODEL", geminiClient.ImageModel(), gemini.DefaultImageModel); warn != "" {
+			fmt.Printf("⚠️  %s\n", warn)
+		}
+
 		uploader, err := storage.NewGCSUploader(ctx, gcsBucket)
 		if err != nil {
 			log.Fatalf("❌ Error initializing GCS uploader: %v", err)
@@ -90,13 +107,31 @@ func main() {
 				imgProcessor.WithMaxChineseChars(maxChars)
 			}
 		}
+		if imageConcurrencyRaw != "" {
+			concurrency, warn := parseImageConcurrency(imageConcurrencyRaw, imgProcessor.Concurrency())
+			if warn != "" {
+				fmt.Printf("⚠️  %s\n", warn)
+			}
+			imgProcessor.WithConcurrency(concurrency)
+		}
+		if imageCacheRaw != "" {
+			cacheEnabled, warn := parseImageCache(imageCacheRaw)
+			if warn != "" {
+				fmt.Printf("⚠️  %s\n", warn)
+			}
+			imgProcessor.WithCacheEnabled(cacheEnabled)
+		}
 		service.SetImageProcessor(imgProcessor)
 		maxCharsLabel := fmt.Sprintf("%d", imgProcessor.MaxChineseChars())
 		if imgProcessor.MaxChineseChars() == 0 {
 			maxCharsLabel = "unlimited"
 		}
-		fmt.Printf("✅ Image translation enabled (GCS bucket: %s, model: %s, size: %s, max Chinese chars: %s)\n",
-			gcsBucket, geminiClient.ImageModel(), geminiClient.ImageSize(), maxCharsLabel)
+		cacheLabel := "enabled"
+		if !imgProcessor.CacheEnabled() {
+			cacheLabel = "disabled"
+		}
+		fmt.Printf("✅ Image translation enabled (GCS bucket: %s, model: %s, size: %s, max Chinese chars: %s, concurrency: %d, cache: %s)\n",
+			gcsBucket, geminiClient.ImageModel(), geminiClient.ImageSize(), maxCharsLabel, imgProcessor.Concurrency(), cacheLabel)
 	} else {
 		fmt.Println("ℹ️  GCS_BUCKET not set; Chinese image translation is disabled")
 	}
@@ -146,4 +181,50 @@ func main() {
 	}
 
 	fmt.Println("🎉 Process completed!")
+}
+
+func parseImageConcurrency(raw string, defaultVal int) (int, string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return defaultVal, ""
+	}
+	n, err := strconv.Atoi(trimmed)
+	if err != nil || n < 1 {
+		return defaultVal, fmt.Sprintf("Invalid IMAGE_CONCURRENCY %q (must be integer >= 1), using default %d", raw, defaultVal)
+	}
+	return n, ""
+}
+
+func parseImageCache(raw string) (bool, string) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "1", "true", "yes", "on":
+		return true, ""
+	case "0", "false", "no", "off":
+		return false, ""
+	default:
+		return true, fmt.Sprintf("Invalid IMAGE_CACHE %q (expected 0/1 or false/true), using default enabled", raw)
+	}
+}
+
+func validateModelName(envName, model, defaultModel string) string {
+	trimmed := strings.TrimSpace(model)
+	if trimmed == "" {
+		return fmt.Sprintf("%s is empty (default: %s); requests will fail unless a valid Gemini model is configured", envName, defaultModel)
+	}
+	if strings.ContainsAny(trimmed, " \t\r\n") {
+		return fmt.Sprintf("%s %q contains whitespace (default: %s); verify the model ID is valid for Gemini v1beta API", envName, model, defaultModel)
+	}
+	for _, r := range trimmed {
+		isValid := (r >= 'a' && r <= 'z') ||
+			(r >= 'A' && r <= 'Z') ||
+			(r >= '0' && r <= '9') ||
+			r == '-' || r == '.' || r == '_' || r == '/'
+		if !isValid {
+			return fmt.Sprintf("%s %q contains invalid characters (default: %s); verify the model ID is valid for Gemini v1beta API", envName, model, defaultModel)
+		}
+	}
+	if !strings.Contains(strings.ToLower(trimmed), "gemini") {
+		return fmt.Sprintf("%s %q does not look like a Gemini model (default: %s); verify it is available on Gemini v1beta API", envName, model, defaultModel)
+	}
+	return ""
 }

@@ -119,3 +119,36 @@ func TestReplaceImageURLs(t *testing.T) {
 		})
 	}
 }
+
+func TestReplaceImageURLsAligned(t *testing.T) {
+	t.Run("replaces altered URLs by positional alignment when counts match", func(t *testing.T) {
+		orig := "![一](https://cdn.example.com/a.png?w=800&fmt=png)\n![二](https://cdn.example.com/b.png)"
+		trans := "![One](https://cdn.example.com/a.png?w=800)\n![Two](https://cdn.example.com/b.png)"
+		replacements := map[string]string{
+			"https://cdn.example.com/a.png?w=800&fmt=png": "https://storage.googleapis.com/bucket/a-en.png",
+		}
+		got, ok := ReplaceImageURLsAligned(orig, trans, replacements)
+		if !ok {
+			t.Fatal("expected ok=true when image counts match")
+		}
+		want := "![One](https://storage.googleapis.com/bucket/a-en.png)\n![Two](https://cdn.example.com/b.png)"
+		if got != want {
+			t.Errorf("got:\n%s\nwant:\n%s", got, want)
+		}
+	})
+
+	t.Run("returns unchanged markdown and ok=false when image counts differ", func(t *testing.T) {
+		orig := "![一](https://cdn.example.com/a.png)\n![二](https://cdn.example.com/b.png)"
+		trans := "![One](https://cdn.example.com/a.png)"
+		replacements := map[string]string{
+			"https://cdn.example.com/a.png": "https://storage.googleapis.com/bucket/a-en.png",
+		}
+		got, ok := ReplaceImageURLsAligned(orig, trans, replacements)
+		if ok {
+			t.Fatal("expected ok=false when image counts differ")
+		}
+		if got != trans {
+			t.Errorf("expected unchanged translated markdown, got %q", got)
+		}
+	})
+}

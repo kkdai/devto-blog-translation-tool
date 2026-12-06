@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/al03034132/devto-blog-translation-tool/internal/devto"
+	"github.com/al03034132/devto-blog-translation-tool/internal/images"
 	"github.com/al03034132/devto-blog-translation-tool/internal/utils"
 )
 
@@ -69,6 +70,13 @@ type ImageProcessor interface {
 	ProcessMarkdown(ctx context.Context, articleID int, markdown string) string
 }
 
+// TranslatedImageProcessor is an optional extension of ImageProcessor that extracts
+// source image URLs from the original markdown and applies replacements to the
+// translated markdown, guarding against URL alterations or count mismatches.
+type TranslatedImageProcessor interface {
+	ProcessTranslatedMarkdown(ctx context.Context, articleID int, originalMarkdown, translatedMarkdown string) string
+}
+
 // Service handles the translation of Dev.to articles
 type Service struct {
 	devtoClient    ArticleClient
@@ -98,6 +106,44 @@ func NewService(devtoClient ArticleClient, geminiClient TextTranslator) *Service
 // SetImageProcessor configures an optional image processor for translating Chinese text in images.
 func (s *Service) SetImageProcessor(p ImageProcessor) {
 	s.imageProcessor = p
+}
+
+func (s *Service) applyImageProcessing(ctx context.Context, articleID int, originalMarkdown, translatedMarkdown string) string {
+	if s.imageProcessor == nil {
+		return translatedMarkdown
+	}
+	if tp, ok := s.imageProcessor.(TranslatedImageProcessor); ok {
+		return tp.ProcessTranslatedMarkdown(ctx, articleID, originalMarkdown, translatedMarkdown)
+	}
+
+	origURLs := images.ExtractImageURLOccurrences(originalMarkdown)
+	if len(origURLs) == 0 {
+		return translatedMarkdown
+	}
+	transURLs := images.ExtractImageURLOccurrences(translatedMarkdown)
+	if len(origURLs) != len(transURLs) {
+		fmt.Printf("  ⚠️  Image count mismatch between original (%d) and translated (%d) markdown; keeping original image URLs\n", len(origURLs), len(transURLs))
+		return translatedMarkdown
+	}
+
+	processedOrig := s.imageProcessor.ProcessMarkdown(ctx, articleID, originalMarkdown)
+	procURLs := images.ExtractImageURLOccurrences(processedOrig)
+	if len(procURLs) != len(origURLs) {
+		fmt.Printf("  ⚠️  Image count mismatch after image processing (%d vs %d); keeping original image URLs\n", len(procURLs), len(origURLs))
+		return translatedMarkdown
+	}
+
+	replacements := make(map[string]string)
+	for i, origURL := range origURLs {
+		if procURLs[i] != origURL {
+			replacements[origURL] = procURLs[i]
+		}
+	}
+	replaced, ok := images.ReplaceImageURLsAligned(originalMarkdown, translatedMarkdown, replacements)
+	if !ok {
+		return translatedMarkdown
+	}
+	return replaced
 }
 
 // TranslateDraftArticles fetches draft articles, translates them, and publishes them
@@ -156,12 +202,8 @@ func (s *Service) TranslateDraftArticles(ctx context.Context) ([]TranslatedArtic
 		// Remove frontmatter before translation
 		contentToTranslate := utils.RemoveFrontmatter(article.BodyMarkdown)
 
-		// Replace images containing Chinese text with English versions (when enabled)
-		if s.imageProcessor != nil {
-			contentToTranslate = s.imageProcessor.ProcessMarkdown(ctx, article.ID, contentToTranslate)
-		}
-
-		// Translate body
+		// Translate body first so failed translations do not incur image generation costs
+		// and long GCS URLs are not altered by the text translation model.
 		fmt.Print("  Translating content... ")
 		if utils.HasFrontmatter(article.BodyMarkdown) {
 			fmt.Print("(removing frontmatter) ")
@@ -175,6 +217,9 @@ func (s *Service) TranslateDraftArticles(ctx context.Context) ([]TranslatedArtic
 		}
 		translatedBody = strings.TrimSpace(translatedBody)
 		fmt.Println("✅")
+
+		// Replace images containing Chinese text with English versions (when enabled)
+		translatedBody = s.applyImageProcessing(ctx, article.ID, contentToTranslate, translatedBody)
 
 		// Update and publish the article to Dev.to
 		fmt.Printf("  Updating article ID %d and publishing... ", article.ID)

@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"image"
 	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -731,4 +734,456 @@ func TestProcessor_WithUploadTimeout(t *testing.T) {
 	if stats := proc.LastStats(); stats.FailedUpload != 1 {
 		t.Errorf("expected FailedUpload=1, got %+v", stats)
 	}
+}
+
+type mockCachingUploader struct {
+	uploadFn    func(ctx context.Context, objectName string, data []byte, contentType string) (string, error)
+	existsFn    func(ctx context.Context, objectName string) (bool, error)
+	publicURLFn func(objectName string) string
+}
+
+func (m *mockCachingUploader) Upload(ctx context.Context, objectName string, data []byte, contentType string) (string, error) {
+	return m.uploadFn(ctx, objectName, data, contentType)
+}
+
+func (m *mockCachingUploader) Exists(ctx context.Context, objectName string) (bool, error) {
+	return m.existsFn(ctx, objectName)
+}
+
+func (m *mockCachingUploader) PublicURL(objectName string) string {
+	if m.publicURLFn != nil {
+		return m.publicURLFn(objectName)
+	}
+	return "https://storage.googleapis.com/test-bucket/" + objectName
+}
+
+func TestProcessor_BoundedConcurrencyAndDeterminism(t *testing.T) {
+	validPNG := encodeTestPNG(t, 200, 150)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(validPNG)
+	}))
+	defer server.Close()
+
+	var mdBuilder strings.Builder
+	for i := 1; i <= 6; i++ {
+		fmt.Fprintf(&mdBuilder, "Section %d:\n![img%d](%s/img%d.png)\n\n", i, i, server.URL, i)
+	}
+	markdown := mdBuilder.String()
+
+	runWithConcurrency := func(concurrency int) (string, Stats, int32) {
+		var active atomic.Int32
+		var maxActive atomic.Int32
+
+		proc := NewProcessor(
+			&mockDetector{fn: func(_ context.Context, _ []byte, _ string) (gemini.Detection, error) {
+				cur := active.Add(1)
+				for {
+					prev := maxActive.Load()
+					if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				time.Sleep(15 * time.Millisecond)
+				active.Add(-1)
+				return gemini.Detection{HasChinese: true, ChineseChars: 10}, nil
+			}},
+			&mockTranslator{fn: func(_ context.Context, _ []byte, _ string) ([]byte, string, error) {
+				return validPNG, "image/png", nil
+			}},
+			&mockVerifier{fn: func(_ context.Context, _ []byte, _ string, _ []byte, _ string) (gemini.Verification, error) {
+				return gemini.Verification{HasChineseText: false, PreservesContent: true}, nil
+			}},
+			&mockUploader{fn: func(_ context.Context, objectName string, _ []byte, _ string) (string, error) {
+				return "https://storage.googleapis.com/bucket/" + objectName, nil
+			}},
+		).WithHTTPClient(server.Client()).WithConcurrency(concurrency).WithRateLimit(0)
+
+		out := proc.ProcessMarkdown(context.Background(), 42, markdown)
+		return out, proc.LastStats(), maxActive.Load()
+	}
+
+	seqOut, seqStats, seqMax := runWithConcurrency(1)
+	concOut, concStats, concMax := runWithConcurrency(2)
+
+	if seqOut != concOut {
+		t.Errorf("concurrent output differs from sequential output:\nseq:\n%s\nconc:\n%s", seqOut, concOut)
+	}
+	if seqStats != concStats || concStats.Replaced != 6 || concStats.Total != 6 {
+		t.Errorf("stats mismatch: seq=%+v conc=%+v", seqStats, concStats)
+	}
+	if seqMax != 1 {
+		t.Errorf("sequential maxActive = %d, want 1", seqMax)
+	}
+	if concMax > 2 {
+		t.Errorf("concurrent maxActive = %d, exceeded bound 2", concMax)
+	}
+	if concMax < 2 {
+		t.Errorf("concurrent maxActive = %d, expected parallel execution of 2 workers", concMax)
+	}
+}
+
+func TestProcessor_RateLimiterAndCancellation(t *testing.T) {
+	validPNG := encodeTestPNG(t, 200, 150)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(validPNG)
+	}))
+	defer server.Close()
+
+	t.Run("rate limiter invokes sleep for subsequent images", func(t *testing.T) {
+		var sleepCalls atomic.Int32
+		proc := NewProcessor(
+			&mockDetector{fn: func(_ context.Context, _ []byte, _ string) (gemini.Detection, error) {
+				return gemini.Detection{HasChinese: false}, nil
+			}},
+			&mockTranslator{},
+			&mockVerifier{},
+			&mockUploader{},
+		).WithHTTPClient(server.Client()).
+			WithConcurrency(2).
+			WithRateLimit(50 * time.Millisecond).
+			WithSleepFunc(func(_ context.Context, d time.Duration) error {
+				if d > 0 {
+					sleepCalls.Add(1)
+				}
+				return nil
+			})
+
+		md := fmt.Sprintf("![1](%s/1.png)\n![2](%s/2.png)\n![3](%s/3.png)", server.URL, server.URL, server.URL)
+		proc.ProcessMarkdown(context.Background(), 1, md)
+		if sleepCalls.Load() < 2 {
+			t.Errorf("expected at least 2 rate-limit sleep calls for 3 images, got %d", sleepCalls.Load())
+		}
+	})
+
+	t.Run("context cancellation aborts remaining images", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var detectCalls atomic.Int32
+
+		proc := NewProcessor(
+			&mockDetector{fn: func(_ context.Context, _ []byte, _ string) (gemini.Detection, error) {
+				if detectCalls.Add(1) == 1 {
+					cancel()
+				}
+				return gemini.Detection{HasChinese: false}, nil
+			}},
+			&mockTranslator{},
+			&mockVerifier{},
+			&mockUploader{},
+		).WithHTTPClient(server.Client()).WithConcurrency(1).WithRateLimit(0)
+
+		md := fmt.Sprintf("![1](%s/1.png)\n![2](%s/2.png)\n![3](%s/3.png)", server.URL, server.URL, server.URL)
+		proc.ProcessMarkdown(ctx, 1, md)
+		if detectCalls.Load() != 1 {
+			t.Errorf("expected processing to stop after 1st image on cancel, got %d detect calls", detectCalls.Load())
+		}
+	})
+}
+
+func TestProcessor_GCSCache(t *testing.T) {
+	validPNG := encodeTestPNG(t, 200, 150)
+	var downloadCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		downloadCalls.Add(1)
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(validPNG)
+	}))
+	defer server.Close()
+
+	imgURL := server.URL + "/cached.png"
+	expectedObj := BuildObjectName(99, imgURL, "image/png")
+	cachedPublicURL := "https://storage.googleapis.com/test-bucket/" + expectedObj
+
+	t.Run("cache hit skips download, detect, generate, verify, and upload", func(t *testing.T) {
+		downloadCalls.Store(0)
+		var detectCalls, genCalls, verifyCalls, uploadCalls atomic.Int32
+
+		uploader := &mockCachingUploader{
+			existsFn: func(_ context.Context, obj string) (bool, error) {
+				return obj == expectedObj, nil
+			},
+			uploadFn: func(_ context.Context, _ string, _ []byte, _ string) (string, error) {
+				uploadCalls.Add(1)
+				return "", errors.New("should not upload on cache hit")
+			},
+		}
+
+		proc := NewProcessor(
+			&mockDetector{fn: func(_ context.Context, _ []byte, _ string) (gemini.Detection, error) {
+				detectCalls.Add(1)
+				return gemini.Detection{HasChinese: true, ChineseChars: 5}, nil
+			}},
+			&mockTranslator{fn: func(_ context.Context, _ []byte, _ string) ([]byte, string, error) {
+				genCalls.Add(1)
+				return validPNG, "image/png", nil
+			}},
+			&mockVerifier{fn: func(_ context.Context, _ []byte, _ string, _ []byte, _ string) (gemini.Verification, error) {
+				verifyCalls.Add(1)
+				return gemini.Verification{PreservesContent: true}, nil
+			}},
+			uploader,
+		).WithHTTPClient(server.Client()).WithRateLimit(0)
+
+		md := "![alt](" + imgURL + ")"
+		got := proc.ProcessMarkdown(context.Background(), 99, md)
+		want := "![alt](" + cachedPublicURL + ")"
+		if got != want {
+			t.Errorf("got %q, want %q", got, want)
+		}
+		if downloadCalls.Load() != 0 || detectCalls.Load() != 0 || genCalls.Load() != 0 || verifyCalls.Load() != 0 || uploadCalls.Load() != 0 {
+			t.Errorf("expected zero downstream calls on cache hit, got download=%d detect=%d gen=%d verify=%d upload=%d",
+				downloadCalls.Load(), detectCalls.Load(), genCalls.Load(), verifyCalls.Load(), uploadCalls.Load())
+		}
+		stats := proc.LastStats()
+		if stats.SkippedCached != 1 || stats.SkippedTotal() != 1 || stats.Replaced != 0 {
+			t.Errorf("unexpected stats on cache hit: %+v", stats)
+		}
+	})
+
+	t.Run("cache disabled bypasses Exists check and runs full pipeline", func(t *testing.T) {
+		downloadCalls.Store(0)
+		var existsCalls, uploadCalls atomic.Int32
+
+		uploader := &mockCachingUploader{
+			existsFn: func(_ context.Context, _ string) (bool, error) {
+				existsCalls.Add(1)
+				return true, nil
+			},
+			uploadFn: func(_ context.Context, obj string, _ []byte, _ string) (string, error) {
+				uploadCalls.Add(1)
+				return "https://storage.googleapis.com/test-bucket/" + obj, nil
+			},
+		}
+
+		proc := NewProcessor(
+			&mockDetector{fn: func(_ context.Context, _ []byte, _ string) (gemini.Detection, error) {
+				return gemini.Detection{HasChinese: true, ChineseChars: 5}, nil
+			}},
+			&mockTranslator{fn: func(_ context.Context, _ []byte, _ string) ([]byte, string, error) {
+				return validPNG, "image/png", nil
+			}},
+			&mockVerifier{fn: func(_ context.Context, _ []byte, _ string, _ []byte, _ string) (gemini.Verification, error) {
+				return gemini.Verification{PreservesContent: true}, nil
+			}},
+			uploader,
+		).WithHTTPClient(server.Client()).WithCacheEnabled(false).WithRateLimit(0)
+
+		if proc.CacheEnabled() {
+			t.Fatal("expected CacheEnabled() to be false")
+		}
+
+		md := "![alt](" + imgURL + ")"
+		got := proc.ProcessMarkdown(context.Background(), 99, md)
+		if !strings.Contains(got, cachedPublicURL) {
+			t.Errorf("expected uploaded URL in output, got %q", got)
+		}
+		if existsCalls.Load() != 0 {
+			t.Errorf("expected 0 Exists calls when cache disabled, got %d", existsCalls.Load())
+		}
+		if uploadCalls.Load() != 1 {
+			t.Errorf("expected 1 Upload call, got %d", uploadCalls.Load())
+		}
+		if stats := proc.LastStats(); stats.Replaced != 1 || stats.SkippedCached != 0 {
+			t.Errorf("unexpected stats: %+v", stats)
+		}
+	})
+
+	t.Run("cache Exists error falls back gracefully to normal pipeline", func(t *testing.T) {
+		downloadCalls.Store(0)
+		var uploadCalls atomic.Int32
+
+		uploader := &mockCachingUploader{
+			existsFn: func(_ context.Context, _ string) (bool, error) {
+				return false, errors.New("gcs transient error")
+			},
+			uploadFn: func(_ context.Context, obj string, _ []byte, _ string) (string, error) {
+				uploadCalls.Add(1)
+				return "https://storage.googleapis.com/test-bucket/" + obj, nil
+			},
+		}
+
+		proc := NewProcessor(
+			&mockDetector{fn: func(_ context.Context, _ []byte, _ string) (gemini.Detection, error) {
+				return gemini.Detection{HasChinese: true, ChineseChars: 5}, nil
+			}},
+			&mockTranslator{fn: func(_ context.Context, _ []byte, _ string) ([]byte, string, error) {
+				return validPNG, "image/png", nil
+			}},
+			&mockVerifier{fn: func(_ context.Context, _ []byte, _ string, _ []byte, _ string) (gemini.Verification, error) {
+				return gemini.Verification{PreservesContent: true}, nil
+			}},
+			uploader,
+		).WithHTTPClient(server.Client()).WithRateLimit(0)
+
+		md := "![alt](" + imgURL + ")"
+		got := proc.ProcessMarkdown(context.Background(), 99, md)
+		if !strings.Contains(got, cachedPublicURL) {
+			t.Errorf("expected fallback upload URL in output, got %q", got)
+		}
+		if uploadCalls.Load() != 1 {
+			t.Errorf("expected 1 Upload call on Exists error fallback, got %d", uploadCalls.Load())
+		}
+	})
+}
+
+func TestProcessor_UploadRetry(t *testing.T) {
+	validPNG := encodeTestPNG(t, 200, 150)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(validPNG)
+	}))
+	defer server.Close()
+
+	t.Run("retries transient upload failures and succeeds on 3rd attempt", func(t *testing.T) {
+		var attempts atomic.Int32
+		var mu sync.Mutex
+		var delays []time.Duration
+
+		proc := NewProcessor(
+			&mockDetector{fn: func(_ context.Context, _ []byte, _ string) (gemini.Detection, error) {
+				return gemini.Detection{HasChinese: true, ChineseChars: 5}, nil
+			}},
+			&mockTranslator{fn: func(_ context.Context, _ []byte, _ string) ([]byte, string, error) {
+				return validPNG, "image/png", nil
+			}},
+			&mockVerifier{fn: func(_ context.Context, _ []byte, _ string, _ []byte, _ string) (gemini.Verification, error) {
+				return gemini.Verification{PreservesContent: true}, nil
+			}},
+			&mockUploader{fn: func(_ context.Context, obj string, _ []byte, _ string) (string, error) {
+				if attempts.Add(1) < 3 {
+					return "", errors.New("temporary gcs 503")
+				}
+				return "https://storage.googleapis.com/bucket/" + obj, nil
+			}},
+		).WithHTTPClient(server.Client()).
+			WithRateLimit(0).
+			WithUploadRetry(3, 100*time.Millisecond).
+			WithSleepFunc(func(_ context.Context, d time.Duration) error {
+				mu.Lock()
+				delays = append(delays, d)
+				mu.Unlock()
+				return nil
+			})
+
+		md := "![a](" + server.URL + "/retry.png)"
+		got := proc.ProcessMarkdown(context.Background(), 7, md)
+		if !strings.Contains(got, "https://storage.googleapis.com/bucket/") {
+			t.Errorf("expected replacement after retry, got %q", got)
+		}
+		if attempts.Load() != 3 {
+			t.Errorf("attempts = %d, want 3", attempts.Load())
+		}
+		if len(delays) != 2 || delays[0] != 100*time.Millisecond || delays[1] != 200*time.Millisecond {
+			t.Errorf("unexpected retry delays: %v", delays)
+		}
+		if stats := proc.LastStats(); stats.Replaced != 1 || stats.FailedUpload != 0 {
+			t.Errorf("unexpected stats: %+v", stats)
+		}
+	})
+
+	t.Run("keeps original after exhausting 3 upload attempts", func(t *testing.T) {
+		var attempts atomic.Int32
+		proc := NewProcessor(
+			&mockDetector{fn: func(_ context.Context, _ []byte, _ string) (gemini.Detection, error) {
+				return gemini.Detection{HasChinese: true, ChineseChars: 5}, nil
+			}},
+			&mockTranslator{fn: func(_ context.Context, _ []byte, _ string) ([]byte, string, error) {
+				return validPNG, "image/png", nil
+			}},
+			&mockVerifier{fn: func(_ context.Context, _ []byte, _ string, _ []byte, _ string) (gemini.Verification, error) {
+				return gemini.Verification{PreservesContent: true}, nil
+			}},
+			&mockUploader{fn: func(_ context.Context, _ string, _ []byte, _ string) (string, error) {
+				attempts.Add(1)
+				return "", errors.New("permanent gcs error")
+			}},
+		).WithHTTPClient(server.Client()).
+			WithRateLimit(0).
+			WithUploadRetry(3, 10*time.Millisecond).
+			WithSleepFunc(func(_ context.Context, _ time.Duration) error { return nil })
+
+		md := "![a](" + server.URL + "/fail.png)"
+		got := proc.ProcessMarkdown(context.Background(), 7, md)
+		if got != md {
+			t.Errorf("expected original markdown on exhausted upload retries, got %q", got)
+		}
+		if attempts.Load() != 3 {
+			t.Errorf("attempts = %d, want 3", attempts.Load())
+		}
+		if stats := proc.LastStats(); stats.FailedUpload != 1 || stats.Replaced != 0 {
+			t.Errorf("unexpected stats: %+v", stats)
+		}
+	})
+}
+
+func TestProcessor_ProcessTranslatedMarkdown(t *testing.T) {
+	validPNG := encodeTestPNG(t, 200, 150)
+	var requestedPaths []string
+	var mu sync.Mutex
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requestedPaths = append(requestedPaths, r.URL.Path)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(validPNG)
+	}))
+	defer server.Close()
+
+	t.Run("downloads from original URL and replaces altered URL in translated markdown", func(t *testing.T) {
+		requestedPaths = nil
+		origURL := server.URL + "/orig.png?v=1&lang=zh"
+		mangledURL := server.URL + "/orig.png?v=1"
+		origMD := "說明：\n![圖一](" + origURL + ")"
+		transMD := "Description:\n![Figure 1](" + mangledURL + ")"
+
+		proc := NewProcessor(
+			&mockDetector{fn: func(_ context.Context, _ []byte, _ string) (gemini.Detection, error) {
+				return gemini.Detection{HasChinese: true, ChineseChars: 10}, nil
+			}},
+			&mockTranslator{fn: func(_ context.Context, _ []byte, _ string) ([]byte, string, error) {
+				return validPNG, "image/png", nil
+			}},
+			&mockVerifier{fn: func(_ context.Context, _ []byte, _ string, _ []byte, _ string) (gemini.Verification, error) {
+				return gemini.Verification{PreservesContent: true}, nil
+			}},
+			&mockUploader{fn: func(_ context.Context, obj string, _ []byte, _ string) (string, error) {
+				return "https://storage.googleapis.com/bucket/" + obj, nil
+			}},
+		).WithHTTPClient(server.Client()).WithRateLimit(0)
+
+		got := proc.ProcessTranslatedMarkdown(context.Background(), 55, origMD, transMD)
+		expectedURL := "https://storage.googleapis.com/bucket/" + BuildObjectName(55, origURL, "image/png")
+		want := "Description:\n![Figure 1](" + expectedURL + ")"
+		if got != want {
+			t.Errorf("got:\n%s\nwant:\n%s", got, want)
+		}
+		if len(requestedPaths) != 1 || requestedPaths[0] != "/orig.png" {
+			t.Errorf("unexpected requested paths: %v", requestedPaths)
+		}
+	})
+
+	t.Run("image count mismatch warns, skips processing, and keeps translated markdown unchanged", func(t *testing.T) {
+		var detectCalls atomic.Int32
+		origMD := fmt.Sprintf("![1](%s/1.png)\n![2](%s/2.png)", server.URL, server.URL)
+		transMD := fmt.Sprintf("![1](%s/1.png)", server.URL)
+
+		proc := NewProcessor(
+			&mockDetector{fn: func(_ context.Context, _ []byte, _ string) (gemini.Detection, error) {
+				detectCalls.Add(1)
+				return gemini.Detection{HasChinese: true, ChineseChars: 10}, nil
+			}},
+			&mockTranslator{},
+			&mockVerifier{},
+			&mockUploader{},
+		).WithHTTPClient(server.Client()).WithRateLimit(0)
+
+		got := proc.ProcessTranslatedMarkdown(context.Background(), 55, origMD, transMD)
+		if got != transMD {
+			t.Errorf("expected translated markdown unchanged on count mismatch, got %q", got)
+		}
+		if detectCalls.Load() != 0 {
+			t.Errorf("expected 0 detect calls on count mismatch, got %d", detectCalls.Load())
+		}
+	})
 }
