@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Quality gate for the image-translation pipeline (issue #15).
+# Quality gate for the image-translation pipeline (issues #15, #20).
 # Runs: gofmt -l, go vet, go build, go test -race -cover, then prints
 # coverage for internal/images and internal/gemini. Exits non-zero on any failure.
 set -uo pipefail
@@ -30,6 +30,9 @@ go test -race -cover -count=1 ./... 2>&1 | tee "$out"
 
 step "P2 targeted (concurrency / cache / upload retry / pipeline order), -race"
 go test -race -count=1 -run 'TestP2_|TestOrderP2_' ./internal/images ./internal/translator || fail=1
+
+step "Issue #20 dense-screenshot integration, -race"
+go test -race -count=1 -run 'TestDense_' ./internal/images || fail=1
 
 step "Coverage (target packages)"
 for pkg in internal/images internal/gemini; do

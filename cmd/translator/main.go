@@ -33,6 +33,8 @@ func main() {
 	geminiImageModel := strings.TrimSpace(geminiImageModelRaw)
 	geminiImageSize := strings.TrimSpace(os.Getenv("GEMINI_IMAGE_SIZE"))
 	imageMaxChineseCharsRaw := strings.TrimSpace(os.Getenv("IMAGE_MAX_CHINESE_CHARS"))
+	imageSkipDenseRaw := strings.TrimSpace(os.Getenv("IMAGE_SKIP_DENSE"))
+	imageMaxCharsPerMPRaw := strings.TrimSpace(os.Getenv("IMAGE_MAX_CHARS_PER_MP"))
 	imageConcurrencyRaw := strings.TrimSpace(os.Getenv("IMAGE_CONCURRENCY"))
 	imageCacheRaw := strings.TrimSpace(os.Getenv("IMAGE_CACHE"))
 
@@ -107,6 +109,20 @@ func main() {
 				imgProcessor.WithMaxChineseChars(maxChars)
 			}
 		}
+		if imageSkipDenseRaw != "" {
+			skipDense, warn := parseImageSkipDense(imageSkipDenseRaw)
+			if warn != "" {
+				fmt.Printf("⚠️  %s\n", warn)
+			}
+			imgProcessor.WithSkipDense(skipDense)
+		}
+		if imageMaxCharsPerMPRaw != "" {
+			maxPerMP, warn := parseImageMaxCharsPerMP(imageMaxCharsPerMPRaw, imgProcessor.MaxCharsPerMP())
+			if warn != "" {
+				fmt.Printf("⚠️  %s\n", warn)
+			}
+			imgProcessor.WithMaxCharsPerMP(maxPerMP)
+		}
 		if imageConcurrencyRaw != "" {
 			concurrency, warn := parseImageConcurrency(imageConcurrencyRaw, imgProcessor.Concurrency())
 			if warn != "" {
@@ -126,12 +142,18 @@ func main() {
 		if imgProcessor.MaxChineseChars() == 0 {
 			maxCharsLabel = "unlimited"
 		}
+		skipDenseLabel := fmt.Sprintf("enabled (max %d chars/MP)", imgProcessor.MaxCharsPerMP())
+		if !imgProcessor.SkipDense() {
+			skipDenseLabel = "disabled"
+		} else if imgProcessor.MaxCharsPerMP() == 0 {
+			skipDenseLabel = "enabled (screenshot types only)"
+		}
 		cacheLabel := "enabled"
 		if !imgProcessor.CacheEnabled() {
 			cacheLabel = "disabled"
 		}
-		fmt.Printf("✅ Image translation enabled (GCS bucket: %s, model: %s, size: %s, max Chinese chars: %s, concurrency: %d, cache: %s)\n",
-			gcsBucket, geminiClient.ImageModel(), geminiClient.ImageSize(), maxCharsLabel, imgProcessor.Concurrency(), cacheLabel)
+		fmt.Printf("✅ Image translation enabled (GCS bucket: %s, model: %s, size: %s, max Chinese chars: %s, skip dense: %s, concurrency: %d, cache: %s)\n",
+			gcsBucket, geminiClient.ImageModel(), geminiClient.ImageSize(), maxCharsLabel, skipDenseLabel, imgProcessor.Concurrency(), cacheLabel)
 	} else {
 		fmt.Println("ℹ️  GCS_BUCKET not set; Chinese image translation is disabled")
 	}
@@ -204,6 +226,29 @@ func parseImageCache(raw string) (bool, string) {
 	default:
 		return true, fmt.Sprintf("Invalid IMAGE_CACHE %q (expected 0/1 or false/true), using default enabled", raw)
 	}
+}
+
+func parseImageSkipDense(raw string) (bool, string) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "1", "true", "yes", "on":
+		return true, ""
+	case "0", "false", "no", "off":
+		return false, ""
+	default:
+		return true, fmt.Sprintf("Invalid IMAGE_SKIP_DENSE %q (expected 0/1 or false/true), using default enabled", raw)
+	}
+}
+
+func parseImageMaxCharsPerMP(raw string, defaultVal int) (int, string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return defaultVal, ""
+	}
+	n, err := strconv.Atoi(trimmed)
+	if err != nil || n < 0 {
+		return defaultVal, fmt.Sprintf("Invalid IMAGE_MAX_CHARS_PER_MP %q (must be integer >= 0), using default %d", raw, defaultVal)
+	}
+	return n, ""
 }
 
 func validateModelName(envName, model, defaultModel string) string {

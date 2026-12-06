@@ -61,7 +61,9 @@ GEMINI_API_KEY=your_gemini_api_key_here
 | `GCS_BUCKET` | 否 | *（未設定則停用）* | 存放翻譯後圖片的 GCS bucket 名稱；未設定時會停用圖片翻譯功能 |
 | `GEMINI_IMAGE_MODEL` | 否 | `gemini-3-pro-image` | 用於生成英文版圖片的 Gemini 圖片模型 |
 | `GEMINI_IMAGE_SIZE` | 否 | `2K` | 翻譯後圖片的輸出解析度（可選 `1K`、`2K` 或 `4K`） |
-| `IMAGE_MAX_CHINESE_CHARS` | 否 | `120` | 估計中文字數超過此門檻的圖片直接跳過重畫（設為 `0` 代表不設上限） |
+| `IMAGE_MAX_CHINESE_CHARS` | 否 | `250` | 估計中文字數超過此門檻的圖片直接跳過重畫（設為 `0` 代表不設上限） |
+| `IMAGE_SKIP_DENSE` | 否 | `1` | 自動跳過終端機/程式碼截圖與高文字密度圖片（設為 `0` 可關閉） |
+| `IMAGE_MAX_CHARS_PER_MP` | 否 | `300` | `IMAGE_SKIP_DENSE=1` 時每百萬像素允許的最高估計中文字數（設為 `0` 可停用面積密度檢查） |
 | `IMAGE_CONCURRENCY` | 否 | `2` | 每篇文章同時處理的圖片數量（設為 `1` 代表循序處理） |
 | `IMAGE_CACHE` | 否 | `1` | 若 GCS 目標物件已存在則直接沿用快取網址，跳過重新偵測與生成（設為 `0` 可關閉） |
 
@@ -100,7 +102,9 @@ GEMINI_API_KEY=your_gemini_api_key_here
    GEMINI_TEXT_MODEL=gemini-4-neon
    GEMINI_IMAGE_MODEL=gemini-3-pro-image
    GEMINI_IMAGE_SIZE=2K
-   IMAGE_MAX_CHINESE_CHARS=120
+   IMAGE_MAX_CHINESE_CHARS=250
+   IMAGE_SKIP_DENSE=1
+   IMAGE_MAX_CHARS_PER_MP=300
    IMAGE_CONCURRENCY=2
    IMAGE_CACHE=1
    ```
@@ -277,11 +281,12 @@ Gemini 4 Neon（`gemini-4-neon`）是 thinking model：模型內部推理所用�
 1. **擷取圖片網址**：掃描 markdown 的 `![alt](url)` 與 HTML 的 `<img src="url">`，自動跳過 fenced code block、inline code、非 `http(s)` 網址與重複網址。
 2. **GCS 快取檢查**：預設啟用（`IMAGE_CACHE=1`），透過 `Object.Attrs` 檢查目標物件（`devto-images/<articleID>/<sha256前16碼>-en.<ext>`）是否已存在於 GCS；若存在則直接沿用公開網址，跳過下載、偵測、生成與驗證。設為 `IMAGE_CACHE=0` 可強制重新處理。
 3. **下載圖片**：套用 **30 秒逾時**、**20 MB** 檔案上限與標準 `User-Agent`/`Accept` 標頭，支援 `image/png`、`image/jpeg`、`image/webp`（若伺服器未回傳正確 `Content-Type` 會自動以 magic bytes 與副檔名推斷）；`image/gif`、`image/svg+xml` 以及過小圖片（寬或高 `< 80px`）會優雅跳過。
-4. **預處理與偵測中文**：先將超大尺寸或過大檔案的圖片縮圖壓縮（長邊上限 `2048px`、單張上限 `4 MB`）以避免超過 Gemini inline payload 限制，再送給文字模型（`GEMINI_TEXT_MODEL`，搭配結構化 JSON schema 與重試）判斷是否含中文並估計中文字數：
+4. **預處理與偵測中文**：先將超大尺寸或過大檔案的圖片縮圖壓縮（長邊上限 `2048px`、單張上限 `4 MB`）以避免超過 Gemini inline payload 限制，再送給文字模型（`GEMINI_TEXT_MODEL`，搭配結構化 JSON schema 與重試）判斷是否含中文、估計中文字數並分類圖片類型（`terminal_screenshot`、`code_screenshot`、`diagram`、`ui`、`photo`、`other`）：
    - 不含中文 → 跳過，保留原圖。
-   - 估計中文字數超過 `IMAGE_MAX_CHINESE_CHARS`（預設 `120`；設為 `0` 代表不設上限）→ 跳過，保留原圖。
-5. **生成英文版圖片**：交由圖片模型（`GEMINI_IMAGE_MODEL`，預設 `gemini-3-pro-image`）處理，內建 per-call timeout、429/5xx 指數退避重試、PNG/JPEG/WebP 長寬比偵測（`1:1`、`2:3`、`3:2`、`3:4`、`4:3`、`9:16`、`16:9`、`21:9`），以及解析度自動降級（`4K → 2K → 1K → 省略`）。
-6. **原圖與新圖比對驗證（含回饋重試）**：將原圖與生成圖一併交給文字模型（`GEMINI_TEXT_MODEL`）檢查，確認已無中文且保留所有主要 UI 元素、面板、圖表與資訊；若首次驗證未通過，會把失敗原因回饋給圖片模型**自動重試生成 1 次**，仍未通過才保留原圖。
+   - `IMAGE_SKIP_DENSE=1`（預設啟用）且圖片為終端機/程式碼截圖（`terminal_screenshot`/`code_screenshot`），或字數密度超過 `IMAGE_MAX_CHARS_PER_MP`（預設每百萬像素 `300` 字，於中文字數 ≥ 50 時套用）→ 跳過（`dense`），保留原圖。
+   - 估計中文字數超過 `IMAGE_MAX_CHINESE_CHARS`（預設 `250`；設為 `0` 代表不設上限）→ 跳過（`too-dense`），保留原圖。
+5. **生成英文版圖片**：交由圖片模型（`GEMINI_IMAGE_MODEL`，預設 `gemini-3-pro-image`）處理，內建 per-call timeout、429/5xx 指數退避重試、PNG/JPEG/WebP 長寬比偵測（`1:1`、`2:3`、`3:2`、`3:4`、`4:3`、`9:16`、`16:9`、`21:9`）、解析度自動降級（`4K → 2K → 1K → 省略`）；遇到 `MAX_TOKENS` 無圖回應時會立即改用精簡 prompt 並降級解析度重試，並設有單張圖片總處理時間上限（預設 **5 分鐘**），超時即安全保留原圖。
+6. **原圖與新圖比對驗證（含回饋重試）**：將原圖與生成圖一併交給文字模型（`GEMINI_TEXT_MODEL`）逐區塊檢查，確認已無中文、完整保留所有主要元素與語意，且沒有亂字/重複字/拼字錯誤（`has_garbled_text`）或文字被裁切（`has_cropped_text`）；任一項不通過時會把失敗原因回饋給圖片模型**自動重試生成 1 次**（於單張時間預算內），重試後仍未通過一律保留原圖。
 7. **上傳 GCS 並替換網址**：上傳至 GCS（附 60 秒逾時與最多 **3 次**指數退避重試）路徑 `devto-images/<articleID>/<sha256前16碼>-en.<ext>`，將譯文中的對應網址替換為公開網址（`https://storage.googleapis.com/<bucket>/...`），並印出本篇圖片處理統計摘要。
 
 任何單張圖片處理失敗時，程式只會印出警告並保留原圖，不會中斷整篇文章的翻譯與發布。
@@ -297,7 +302,7 @@ Gemini 4 Neon（`gemini-4-neon`）是 thinking model：模型內部推理所用�
 
 ### 門檻調整與成本提醒
 
-- **門檻調整建議（`IMAGE_MAX_CHINESE_CHARS`）**：預設值 `120` 適用於多數 UI 截圖與架構圖；若有需要可再調高，或設為 `IMAGE_MAX_CHINESE_CHARS=0` 完全停用字數上限。
+- **門檻與密度調整建議（`IMAGE_MAX_CHINESE_CHARS`、`IMAGE_SKIP_DENSE`、`IMAGE_MAX_CHARS_PER_MP`）**：預設設定（`IMAGE_SKIP_DENSE=1`、`IMAGE_MAX_CHARS_PER_MP=300`、`IMAGE_MAX_CHINESE_CHARS=250`）適合翻譯架構圖、流程圖與低密度 UI 截圖，並自動保留容易出現亂字或裁切的終端機/程式碼高密度截圖。若確定要嘗試重畫高密度截圖，可設為 `IMAGE_SKIP_DENSE=0` 並視需要調高或歸零 `IMAGE_MAX_CHINESE_CHARS`。
 - **成本與時間提醒**：每張含中文（且未超過門檻）的圖片至少會觸發 **3 次 Gemini API 呼叫**（偵測、生成、驗證），處理多圖文章時請留意執行時間與 API 費用。
 
 ## Frontmatter 處理
@@ -409,9 +414,9 @@ gcloud storage buckets add-iam-policy-binding gs://YOUR_BUCKET_NAME \
   --member=allUsers --role=roles/storage.objectViewer
 ```
 
-### 圖片全部都被跳過（`too much text`）
+### 圖片全部都被跳過（`too much text` / `skipped dense`）
 
-請檢查 `IMAGE_MAX_CHINESE_CHARS` 設定（預設 `120`）。若文章中的圖片多為字數較多的截圖或圖表，可調高數值或設為 `0`（不設上限）。
+請檢查 `IMAGE_MAX_CHINESE_CHARS`（預設 `250`）、`IMAGE_SKIP_DENSE`（預設 `1`）與 `IMAGE_MAX_CHARS_PER_MP`（預設 `300`）。終端機/程式碼或超高文字密度截圖預設會跳過以避免重畫產生亂字或裁切；若要強制重畫，可設為 `IMAGE_SKIP_DENSE=0` 或調高門檻。
 
 ### 「API request failed with status 422」
 

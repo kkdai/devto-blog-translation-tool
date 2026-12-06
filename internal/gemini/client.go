@@ -240,6 +240,16 @@ type nonDegradableError struct {
 func (e *nonDegradableError) Error() string { return e.err.Error() }
 func (e *nonDegradableError) Unwrap() error { return e.err }
 
+// maxTokensDegradableError marks a MAX_TOKENS response with no inline image.
+// Instead of retrying the exact same request, image generation degrades immediately
+// (shorter prompt and/or lower ImageSize).
+type maxTokensDegradableError struct {
+	err error
+}
+
+func (e *maxTokensDegradableError) Error() string { return e.err.Error() }
+func (e *maxTokensDegradableError) Unwrap() error { return e.err }
+
 func isRetryableError(ctx context.Context, err error) bool {
 	if err == nil {
 		return false
@@ -249,6 +259,10 @@ func isRetryableError(ctx context.Context, err error) bool {
 	}
 	var nonDeg *nonDegradableError
 	if errors.As(err, &nonDeg) {
+		return false
+	}
+	var maxTok *maxTokensDegradableError
+	if errors.As(err, &maxTok) {
 		return false
 	}
 	var rErr *retryableError

@@ -18,7 +18,15 @@ import (
 )
 
 const (
-	detectChinesePrompt = `Does this image contain any Chinese characters (Traditional or Simplified Chinese text)? Estimate the total number of Chinese characters visible in the image. Respond ONLY with a JSON object in the exact format {"has_chinese_text": true, "chinese_char_count": 12} or {"has_chinese_text": false, "chinese_char_count": 0}. Do not include any other text.`
+	// Image type categories returned by DetectChineseText.
+	ImageTypeTerminalScreenshot = "terminal_screenshot"
+	ImageTypeCodeScreenshot     = "code_screenshot"
+	ImageTypeDiagram            = "diagram"
+	ImageTypeUI                 = "ui"
+	ImageTypePhoto              = "photo"
+	ImageTypeOther              = "other"
+
+	detectChinesePrompt = `Does this image contain any Chinese characters (Traditional or Simplified Chinese text)? Estimate the total number of Chinese characters visible in the image, and classify the image into one of these types: "terminal_screenshot" (terminal/CLI/tmux/console panes), "code_screenshot" (code editor/IDE/source code), "diagram" (architecture diagram, flowchart, chart, graph, infographic), "ui" (GUI/web/app screenshot), "photo" (photograph), or "other". Respond ONLY with a JSON object in the exact format {"has_chinese_text": true, "chinese_char_count": 12, "image_type": "diagram"} or {"has_chinese_text": false, "chinese_char_count": 0, "image_type": "photo"}. Do not include any other text.`
 
 	translateImagePrompt = `Recreate this image faithfully as an English version.
 Strict requirements:
@@ -28,10 +36,14 @@ Strict requirements:
 4. Keep code snippets, identifiers, file paths, URLs, numbers, and proper nouns/brand names as-is.
 5. Slightly adjust font size or line wrapping if needed so longer English text fits cleanly without overlapping or clipping.`
 
-	verifyImagePrompt = `The first image is the original image, and the second image is its English-translated version. Compare both images carefully and check two things:
-1. Does the second image still contain any Chinese characters (Traditional or Simplified Chinese text)?
-2. Does the second image preserve all major UI elements, panels, dialogs, chart/diagram sections, and information from the first image (with only the text language changed to English)? Minor font sizing or spacing differences to accommodate English text are acceptable, but if any major element is missing, removed, cropped, or has noticeably different content, set preserves_content to false.
-Respond ONLY with a JSON object in the exact format {"has_chinese_text": false, "preserves_content": true, "reason": "short string"}. Do not include any other text.`
+	compactTranslateImagePrompt = `Translate all Chinese text in this image into concise English. Keep the exact layout, visual elements, and code unchanged. Zero Chinese characters may remain.`
+
+	verifyImagePrompt = `The first image is the original image, and the second image is its English-translated version. Inspect both images carefully section by section (including narrow panes, small labels, headers, footers, and edges) and check four things:
+1. has_chinese_text: Does the second image still contain any Chinese characters (Traditional or Simplified Chinese text)?
+2. preserves_content: Does the second image preserve all major UI elements, panels, dialogs, chart/diagram sections, layout, and information from the first image (with only the text language changed to English)? Minor font sizing or spacing differences to accommodate English text are acceptable, but if any element is missing, removed, rewritten, altered in meaning, or shifted into the wrong section, set preserves_content to false.
+3. has_garbled_text: Does the second image contain any garbled text, misspelled or nonsensical words, duplicated/repeated words or letters (e.g., "supplenshot", "tryou to"), overlapping/unreadable characters, or corrupted text? If uncertain, set has_garbled_text to true.
+4. has_cropped_text: Is any text cut off, clipped, or cropped at the edges of the image or inside any panel, pane, or box? If uncertain, set has_cropped_text to true.
+Respond ONLY with a JSON object in the exact format {"has_chinese_text": false, "preserves_content": true, "has_garbled_text": false, "has_cropped_text": false, "reason": "short string"}. Do not include any other text.`
 
 	// defaultMaxImageDimension is the maximum pixel dimension (width or height) sent to Gemini inline.
 	defaultMaxImageDimension = 2048
@@ -59,8 +71,20 @@ var (
 				Type:        genai.TypeInteger,
 				Description: "Estimated total number of Chinese characters visible in the image.",
 			},
+			"image_type": {
+				Type: genai.TypeString,
+				Enum: []string{
+					ImageTypeTerminalScreenshot,
+					ImageTypeCodeScreenshot,
+					ImageTypeDiagram,
+					ImageTypeUI,
+					ImageTypePhoto,
+					ImageTypeOther,
+				},
+				Description: "Category of the image (terminal_screenshot, code_screenshot, diagram, ui, photo, other).",
+			},
 		},
-		Required: []string{"has_chinese_text", "chinese_char_count"},
+		Required: []string{"has_chinese_text", "chinese_char_count", "image_type"},
 	}
 
 	verifyImageSchema = &genai.Schema{
@@ -72,14 +96,22 @@ var (
 			},
 			"preserves_content": {
 				Type:        genai.TypeBoolean,
-				Description: "Whether all major visual elements and information from the original image are preserved.",
+				Description: "Whether all major visual elements and information from the original image are preserved without omission or rewriting.",
+			},
+			"has_garbled_text": {
+				Type:        genai.TypeBoolean,
+				Description: "Whether the translated image contains garbled, misspelled, duplicated/repeated, or unreadable text.",
+			},
+			"has_cropped_text": {
+				Type:        genai.TypeBoolean,
+				Description: "Whether any text in the translated image is cropped, clipped, or cut off at image or panel edges.",
 			},
 			"reason": {
 				Type:        genai.TypeString,
 				Description: "Short explanation of the verification result or any issues found.",
 			},
 		},
-		Required: []string{"has_chinese_text", "preserves_content", "reason"},
+		Required: []string{"has_chinese_text", "preserves_content", "has_garbled_text", "has_cropped_text", "reason"},
 	}
 )
 
@@ -87,23 +119,34 @@ var (
 type Detection struct {
 	HasChinese   bool
 	ChineseChars int
+	ImageType    string
 }
 
 // Verification holds the result of comparing an original image with its translated version.
 type Verification struct {
 	HasChineseText   bool
 	PreservesContent bool
+	HasGarbledText   bool
+	HasCroppedText   bool
 	Reason           string
 }
 
+// Passed reports whether the translated image passed all verification checks.
+func (v Verification) Passed() bool {
+	return !v.HasChineseText && v.PreservesContent && !v.HasGarbledText && !v.HasCroppedText
+}
+
 type chineseDetectionResult struct {
-	HasChineseText   bool `json:"has_chinese_text"`
-	ChineseCharCount int  `json:"chinese_char_count"`
+	HasChineseText   bool   `json:"has_chinese_text"`
+	ChineseCharCount int    `json:"chinese_char_count"`
+	ImageType        string `json:"image_type"`
 }
 
 type verificationResult struct {
 	HasChineseText   bool   `json:"has_chinese_text"`
 	PreservesContent bool   `json:"preserves_content"`
+	HasGarbledText   bool   `json:"has_garbled_text"`
+	HasCroppedText   bool   `json:"has_cropped_text"`
 	Reason           string `json:"reason"`
 }
 
@@ -369,6 +412,7 @@ func parseChineseDetectionJSON(raw string) (Detection, error) {
 	return Detection{
 		HasChinese:   result.HasChineseText,
 		ChineseChars: result.ChineseCharCount,
+		ImageType:    strings.ToLower(strings.TrimSpace(result.ImageType)),
 	}, nil
 }
 
@@ -438,6 +482,8 @@ func parseVerificationJSON(raw string) (Verification, error) {
 	return Verification{
 		HasChineseText:   result.HasChineseText,
 		PreservesContent: result.PreservesContent,
+		HasGarbledText:   result.HasGarbledText,
+		HasCroppedText:   result.HasCroppedText,
 		Reason:           strings.TrimSpace(result.Reason),
 	}, nil
 }
@@ -448,6 +494,17 @@ func buildTranslateImagePrompt(feedback string) string {
 		return translateImagePrompt
 	}
 	return fmt.Sprintf("%s\n\nIMPORTANT CORRECTION FROM PREVIOUS ATTEMPT: The previous generated image had the following issue: %s. Fix this issue completely while keeping all other elements intact.", translateImagePrompt, feedback)
+}
+
+func buildCompactTranslateImagePrompt(feedback string) string {
+	feedback = strings.TrimSpace(feedback)
+	if feedback == "" {
+		return compactTranslateImagePrompt
+	}
+	if len(feedback) > maxDiagnosticSnippetLen {
+		feedback = feedback[:maxDiagnosticSnippetLen]
+	}
+	return fmt.Sprintf("%s Fix: %s.", compactTranslateImagePrompt, feedback)
 }
 
 // imageSizeFallbackChain returns the ordered list of ImageSize values to try,
@@ -496,6 +553,9 @@ func extractImageFromResponse(resp *genai.GenerateContentResponse) ([]byte, stri
 		if isBlockingFinishReason(cand.FinishReason) {
 			return nil, "", &nonDegradableError{err: fmt.Errorf("image generation blocked by Gemini (finishReason=%s)", cand.FinishReason)}
 		}
+		if cand.FinishReason == genai.FinishReasonMaxTokens {
+			return nil, "", &maxTokensDegradableError{err: fmt.Errorf("no image candidate content returned by Gemini (finishReason=%s)", cand.FinishReason)}
+		}
 		return nil, "", &retryableError{err: fmt.Errorf("no image candidate content returned by Gemini (finishReason=%s)", cand.FinishReason)}
 	}
 
@@ -521,6 +581,9 @@ func extractImageFromResponse(resp *genai.GenerateContentResponse) ([]byte, stri
 	if isBlockingFinishReason(cand.FinishReason) {
 		return nil, "", &nonDegradableError{err: fmt.Errorf("image generation blocked by Gemini (%s)", detail)}
 	}
+	if cand.FinishReason == genai.FinishReasonMaxTokens {
+		return nil, "", &maxTokensDegradableError{err: fmt.Errorf("no inline image data found in Gemini response (%s)", detail)}
+	}
 	return nil, "", &retryableError{err: fmt.Errorf("no inline image data found in Gemini response (%s)", detail)}
 }
 
@@ -539,19 +602,30 @@ func (c *Client) TranslateImageWithFeedback(ctx context.Context, imageData []byt
 
 	prepData, prepMIME, _ := preprocessImage(imageData, mimeType, defaultMaxImageDimension, defaultMaxInlineImageBytes)
 	aspectRatio := detectAspectRatio(prepData)
-	prompt := buildTranslateImagePrompt(feedback)
+	normalPrompt := buildTranslateImagePrompt(feedback)
+	compactPrompt := buildCompactTranslateImagePrompt(feedback)
 
-	contents := []*genai.Content{
-		genai.NewContentFromParts([]*genai.Part{
-			genai.NewPartFromBytes(prepData, prepMIME),
-			genai.NewPartFromText(prompt),
-		}, genai.RoleUser),
+	makeContents := func(prompt string) []*genai.Content {
+		return []*genai.Content{
+			genai.NewContentFromParts([]*genai.Part{
+				genai.NewPartFromBytes(prepData, prepMIME),
+				genai.NewPartFromText(prompt),
+			}, genai.RoleUser),
+		}
 	}
 
 	sizes := imageSizeFallbackChain(c.ImageSize(), prepData)
+	useCompactPrompt := false
 	var lastErr error
 
-	for idx, imgSize := range sizes {
+	for idx := 0; idx < len(sizes); {
+		imgSize := sizes[idx]
+		prompt := normalPrompt
+		if useCompactPrompt {
+			prompt = compactPrompt
+		}
+		contents := makeContents(prompt)
+
 		var imgConfig *genai.ImageConfig
 		if imgSize != "" || aspectRatio != "" {
 			imgConfig = &genai.ImageConfig{
@@ -589,7 +663,30 @@ func (c *Client) TranslateImageWithFeedback(ctx context.Context, imageData []byt
 		}
 		lastErr = callErr
 
-		if isNonDegradableError(ctx, callErr) || idx+1 >= len(sizes) {
+		if isNonDegradableError(ctx, callErr) {
+			break
+		}
+
+		var maxTokErr *maxTokensDegradableError
+		isMaxTokens := errors.As(callErr, &maxTokErr)
+		if isMaxTokens && !useCompactPrompt {
+			useCompactPrompt = true
+			if idx+1 < len(sizes) {
+				idx++
+			}
+			nextSize := sizes[idx]
+			if nextSize == "" {
+				nextSize = "default"
+			}
+			curSize := imgSize
+			if curSize == "" {
+				curSize = "default"
+			}
+			fmt.Printf("\n    ⚠️  image generation at %s hit MAX_TOKENS without image, degrading to compact prompt + %s... ", curSize, nextSize)
+			continue
+		}
+
+		if idx+1 >= len(sizes) {
 			break
 		}
 		nextSize := sizes[idx+1]
@@ -601,6 +698,7 @@ func (c *Client) TranslateImageWithFeedback(ctx context.Context, imageData []byt
 			curSize = "default"
 		}
 		fmt.Printf("\n    ⚠️  image generation at %s failed (%v), degrading to %s... ", curSize, callErr, nextSize)
+		idx++
 	}
 
 	return nil, "", lastErr
