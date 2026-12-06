@@ -59,6 +59,56 @@ func TestParseImageCache(t *testing.T) {
 	}
 }
 
+func TestParseImageSkipDense(t *testing.T) {
+	tests := []struct {
+		raw      string
+		want     bool
+		wantWarn bool
+	}{
+		{"", true, false},
+		{"1", true, false},
+		{"true", true, false},
+		{"0", false, false},
+		{"false", false, false},
+		{"off", false, false},
+		{"invalid", true, true},
+	}
+
+	for _, tt := range tests {
+		got, warn := parseImageSkipDense(tt.raw)
+		if got != tt.want {
+			t.Errorf("parseImageSkipDense(%q) = %v, want %v", tt.raw, got, tt.want)
+		}
+		if (warn != "") != tt.wantWarn {
+			t.Errorf("parseImageSkipDense(%q) warn = %q, wantWarn = %v", tt.raw, warn, tt.wantWarn)
+		}
+	}
+}
+
+func TestParseImageMaxCharsPerMP(t *testing.T) {
+	tests := []struct {
+		raw      string
+		want     int
+		wantWarn bool
+	}{
+		{"", 300, false},
+		{"0", 0, false},
+		{"450", 450, false},
+		{"-1", 300, true},
+		{"abc", 300, true},
+	}
+
+	for _, tt := range tests {
+		got, warn := parseImageMaxCharsPerMP(tt.raw, 300)
+		if got != tt.want {
+			t.Errorf("parseImageMaxCharsPerMP(%q) = %d, want %d", tt.raw, got, tt.want)
+		}
+		if (warn != "") != tt.wantWarn {
+			t.Errorf("parseImageMaxCharsPerMP(%q) warn = %q, wantWarn = %v", tt.raw, warn, tt.wantWarn)
+		}
+	}
+}
+
 func TestValidateModelName(t *testing.T) {
 	tests := []struct {
 		name        string

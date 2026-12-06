@@ -28,7 +28,16 @@ const (
 	DefaultUploadTimeout = 60 * time.Second
 	// DefaultMaxChineseChars is the maximum estimated Chinese character count
 	// allowed before an image is skipped as too text-dense to redraw cleanly.
-	DefaultMaxChineseChars = 120
+	DefaultMaxChineseChars = 250
+	// DefaultMaxCharsPerMP is the default maximum Chinese character density
+	// (estimated Chinese characters per megapixel) allowed when dense-image skipping is enabled.
+	DefaultMaxCharsPerMP = 300
+	// DefaultImageTimeBudget is the default maximum total time allowed to process
+	// (generate, verify, and retry) a single image before keeping the original.
+	DefaultImageTimeBudget = 5 * time.Minute
+	// minCharsForDensityCheck avoids skipping small diagrams/badges with only a few Chinese characters
+	// whose small pixel area would otherwise produce a misleadingly high chars/MP ratio.
+	minCharsForDensityCheck = 50
 	// DefaultMinImageDimension is the minimum width and height (in pixels) required
 	// for an image to be processed; smaller images (icons/badges) are skipped.
 	DefaultMinImageDimension = 80
@@ -94,6 +103,7 @@ type Stats struct {
 	SkippedTooSmall  int
 	SkippedNoChinese int
 	SkippedTooDense  int
+	SkippedDense     int
 	FailedDownload   int
 	FailedDetect     int
 	FailedGenerate   int
@@ -103,7 +113,7 @@ type Stats struct {
 
 // SkippedTotal returns the total number of skipped images across all skip reasons.
 func (s Stats) SkippedTotal() int {
-	return s.SkippedCached + s.SkippedGIF + s.SkippedSVG + s.SkippedTooSmall + s.SkippedNoChinese + s.SkippedTooDense
+	return s.SkippedCached + s.SkippedGIF + s.SkippedSVG + s.SkippedTooSmall + s.SkippedNoChinese + s.SkippedTooDense + s.SkippedDense
 }
 
 // FailedTotal returns the total number of failed images across all failure stages.
@@ -138,6 +148,9 @@ type Processor struct {
 	httpClient           *http.Client
 	maxBytes             int64
 	maxChineseChars      int
+	skipDense            bool
+	maxCharsPerMP        int
+	imageTimeBudget      time.Duration
 	minImageDimension    int
 	uploadTimeout        time.Duration
 	concurrency          int
@@ -146,6 +159,7 @@ type Processor struct {
 	uploadMaxRetries     int
 	uploadRetryBaseDelay time.Duration
 	sleep                func(ctx context.Context, d time.Duration) error
+	now                  func() time.Time
 	detector             ChineseDetector
 	translator           ImageTranslator
 	verifier             ImageVerifier
@@ -161,6 +175,9 @@ func NewProcessor(detector ChineseDetector, translator ImageTranslator, verifier
 		httpClient:           &http.Client{Timeout: DefaultHTTPTimeout},
 		maxBytes:             DefaultMaxImageBytes,
 		maxChineseChars:      DefaultMaxChineseChars,
+		skipDense:            true,
+		maxCharsPerMP:        DefaultMaxCharsPerMP,
+		imageTimeBudget:      DefaultImageTimeBudget,
 		minImageDimension:    DefaultMinImageDimension,
 		uploadTimeout:        DefaultUploadTimeout,
 		concurrency:          DefaultConcurrency,
@@ -203,6 +220,51 @@ func (p *Processor) WithMaxChineseChars(max int) *Processor {
 // MaxChineseChars returns the configured maximum Chinese character threshold (0 means unlimited).
 func (p *Processor) MaxChineseChars() int {
 	return p.maxChineseChars
+}
+
+// WithSkipDense enables or disables skipping dense images (terminal/code screenshots and high chars/MP).
+func (p *Processor) WithSkipDense(enabled bool) *Processor {
+	p.skipDense = enabled
+	return p
+}
+
+// SkipDense reports whether dense/screenshot image skipping is enabled.
+func (p *Processor) SkipDense() bool {
+	return p.skipDense
+}
+
+// WithMaxCharsPerMP overrides the maximum Chinese characters per megapixel allowed when SkipDense is enabled.
+// Setting perMP to 0 disables area-density skipping (terminal/code screenshot type skipping still applies when SkipDense is true).
+func (p *Processor) WithMaxCharsPerMP(perMP int) *Processor {
+	if perMP >= 0 {
+		p.maxCharsPerMP = perMP
+	}
+	return p
+}
+
+// MaxCharsPerMP returns the configured maximum Chinese characters per megapixel (0 means disabled).
+func (p *Processor) MaxCharsPerMP() int {
+	return p.maxCharsPerMP
+}
+
+// WithImageTimeBudget overrides the maximum total time allowed for processing a single image
+// (including generation, verification, and retries). Setting d to 0 disables the per-image time budget.
+func (p *Processor) WithImageTimeBudget(d time.Duration) *Processor {
+	if d >= 0 {
+		p.imageTimeBudget = d
+	}
+	return p
+}
+
+// ImageTimeBudget returns the configured per-image processing time budget (0 means unlimited).
+func (p *Processor) ImageTimeBudget() time.Duration {
+	return p.imageTimeBudget
+}
+
+// WithClockFunc overrides the clock function used for per-image time budgets and elapsed logging (useful in tests).
+func (p *Processor) WithClockFunc(fn func() time.Time) *Processor {
+	p.now = fn
+	return p
 }
 
 // WithMinImageDimension overrides the minimum width/height (in pixels) required to process an image.
@@ -311,6 +373,26 @@ func (p *Processor) wait(ctx context.Context, d time.Duration) error {
 	}
 }
 
+func (p *Processor) currentTime() time.Time {
+	if p.now != nil {
+		return p.now()
+	}
+	return time.Now()
+}
+
+func (p *Processor) budgetExceeded(start time.Time) bool {
+	return p.imageTimeBudget > 0 && p.currentTime().Sub(start) >= p.imageTimeBudget
+}
+
+func isDenseScreenshotType(imageType string) bool {
+	switch strings.ToLower(strings.TrimSpace(imageType)) {
+	case gemini.ImageTypeTerminalScreenshot, gemini.ImageTypeCodeScreenshot, "terminal", "code":
+		return true
+	default:
+		return false
+	}
+}
+
 type imageOutcome int
 
 const (
@@ -322,6 +404,7 @@ const (
 	outcomeSkippedTooSmall
 	outcomeSkippedNoChinese
 	outcomeSkippedTooDense
+	outcomeSkippedDense
 	outcomeFailedDownload
 	outcomeFailedDetect
 	outcomeFailedGenerate
@@ -423,6 +506,8 @@ func (p *Processor) ProcessTranslatedMarkdown(ctx context.Context, articleID int
 			stats.SkippedNoChinese++
 		case outcomeSkippedTooDense:
 			stats.SkippedTooDense++
+		case outcomeSkippedDense:
+			stats.SkippedDense++
 		case outcomeFailedDownload:
 			stats.FailedDownload++
 		case outcomeFailedDetect:
@@ -450,7 +535,7 @@ func (p *Processor) ProcessTranslatedMarkdown(ctx context.Context, articleID int
 }
 
 func (p *Processor) processOneImage(ctx context.Context, articleID, idx, total int, imgURL string, limiter *rateLimiter) imageResult {
-	imgStart := time.Now()
+	imgStart := p.currentTime()
 	prefix := fmt.Sprintf("  🖼️  Image %d/%d: %s ... ", idx+1, total, imgURL)
 
 	if err := ctx.Err(); err != nil {
@@ -502,74 +587,140 @@ func (p *Processor) processOneImage(ctx context.Context, articleID, idx, total i
 		return imageResult{origURL: imgURL, outcome: outcomeSkippedTooSmall}
 	}
 
-	detection, err := p.detector.DetectChineseText(ctx, data, mimeType)
+	imgCtx := ctx
+	var budgetCancel context.CancelFunc
+	if p.imageTimeBudget > 0 && p.now == nil {
+		imgCtx, budgetCancel = context.WithTimeout(ctx, p.imageTimeBudget)
+		defer budgetCancel()
+	}
+
+	detection, err := p.detector.DetectChineseText(imgCtx, data, mimeType)
 	if err != nil {
-		p.logf("%s⚠️  detection failed [%s] (%v), keeping original\n", prefix, meta, err)
+		if p.isBudgetError(ctx, imgCtx, imgStart, err) {
+			p.logf("%s⚠️  image time budget (%v) exceeded during detection [%s], keeping original\n", prefix, p.imageTimeBudget, meta)
+		} else {
+			p.logf("%s⚠️  detection failed [%s] (%v), keeping original\n", prefix, meta, err)
+		}
 		return imageResult{origURL: imgURL, outcome: outcomeFailedDetect}
 	}
 	if !detection.HasChinese {
 		p.logf("%s⏭️  no Chinese text [%s]\n", prefix, meta)
 		return imageResult{origURL: imgURL, outcome: outcomeSkippedNoChinese}
 	}
+	if p.skipDense {
+		if isDenseScreenshotType(detection.ImageType) {
+			p.logf("%s⏭️  skipped dense screenshot (type=%s, ~%d Chinese chars) [%s], keeping original\n", prefix, detection.ImageType, detection.ChineseChars, meta)
+			return imageResult{origURL: imgURL, outcome: outcomeSkippedDense}
+		}
+		if p.maxCharsPerMP > 0 && hasDims && w > 0 && h > 0 && detection.ChineseChars >= minCharsForDensityCheck {
+			megapixels := (float64(w) * float64(h)) / 1_000_000.0
+			charsPerMP := float64(detection.ChineseChars) / megapixels
+			if charsPerMP > float64(p.maxCharsPerMP) {
+				p.logf("%s⏭️  skipped dense image (~%d Chinese chars, %.0f chars/MP > %d) [%s], keeping original\n", prefix, detection.ChineseChars, charsPerMP, p.maxCharsPerMP, meta)
+				return imageResult{origURL: imgURL, outcome: outcomeSkippedDense}
+			}
+		}
+	}
 	if p.maxChineseChars > 0 && detection.ChineseChars > p.maxChineseChars {
 		p.logf("%s⏭️  too much text (~%d Chinese chars > %d) [%s], keeping original\n", prefix, detection.ChineseChars, p.maxChineseChars, meta)
 		return imageResult{origURL: imgURL, outcome: outcomeSkippedTooDense}
 	}
 
-	translatedData, outMIME, err := p.translator.TranslateImage(ctx, data, mimeType)
-	if err != nil {
-		p.logf("%s⚠️  image generation failed [%s] (%v), keeping original\n", prefix, meta, err)
+	if p.budgetExceeded(imgStart) {
+		p.logf("%s⚠️  image time budget (%v) exceeded before generation [%s], keeping original\n", prefix, p.imageTimeBudget, meta)
 		return imageResult{origURL: imgURL, outcome: outcomeFailedGenerate}
 	}
 
-	verification, err := p.verifier.VerifyTranslatedImage(ctx, data, mimeType, translatedData, outMIME)
+	translatedData, outMIME, err := p.translator.TranslateImage(imgCtx, data, mimeType)
 	if err != nil {
-		p.logf("%s⚠️  verification failed [%s] (%v), keeping original\n", prefix, meta, err)
+		if p.isBudgetError(ctx, imgCtx, imgStart, err) {
+			p.logf("%s⚠️  image time budget (%v) exceeded during generation [%s], keeping original\n", prefix, p.imageTimeBudget, meta)
+		} else {
+			p.logf("%s⚠️  image generation failed [%s] (%v), keeping original\n", prefix, meta, err)
+		}
+		return imageResult{origURL: imgURL, outcome: outcomeFailedGenerate}
+	}
+
+	if p.budgetExceeded(imgStart) {
+		p.logf("%s⚠️  image time budget (%v) exceeded before verification [%s], keeping original\n", prefix, p.imageTimeBudget, meta)
 		return imageResult{origURL: imgURL, outcome: outcomeFailedVerify}
 	}
 
-	if verification.HasChineseText || !verification.PreservesContent {
+	verification, err := p.verifier.VerifyTranslatedImage(imgCtx, data, mimeType, translatedData, outMIME)
+	if err != nil {
+		if p.isBudgetError(ctx, imgCtx, imgStart, err) {
+			p.logf("%s⚠️  image time budget (%v) exceeded during verification [%s], keeping original\n", prefix, p.imageTimeBudget, meta)
+		} else {
+			p.logf("%s⚠️  verification failed [%s] (%v), keeping original\n", prefix, meta, err)
+		}
+		return imageResult{origURL: imgURL, outcome: outcomeFailedVerify}
+	}
+
+	if !verification.Passed() {
 		feedback := buildVerificationFeedback(verification)
+		if p.budgetExceeded(imgStart) {
+			p.logf("%s⚠️  image time budget (%v) exceeded before retry (%s) [%s], keeping original\n", prefix, p.imageTimeBudget, feedback, meta)
+			return imageResult{origURL: imgURL, outcome: outcomeFailedVerify}
+		}
 		p.logf("%s🔄 verification rejected (%s), retrying image generation once...\n", prefix, feedback)
 
-		translatedData, outMIME, err = p.translateWithFeedback(ctx, data, mimeType, feedback)
+		translatedData, outMIME, err = p.translateWithFeedback(imgCtx, data, mimeType, feedback)
 		if err != nil {
-			p.logf("%s⚠️  retry image generation failed [%s] (%v), keeping original\n", prefix, meta, err)
+			if p.isBudgetError(ctx, imgCtx, imgStart, err) {
+				p.logf("%s⚠️  image time budget (%v) exceeded during retry generation [%s], keeping original\n", prefix, p.imageTimeBudget, meta)
+			} else {
+				p.logf("%s⚠️  retry image generation failed [%s] (%v), keeping original\n", prefix, meta, err)
+			}
 			return imageResult{origURL: imgURL, outcome: outcomeFailedGenerate}
 		}
 
-		verification, err = p.verifier.VerifyTranslatedImage(ctx, data, mimeType, translatedData, outMIME)
+		if p.budgetExceeded(imgStart) {
+			p.logf("%s⚠️  image time budget (%v) exceeded before retry verification [%s], keeping original\n", prefix, p.imageTimeBudget, meta)
+			return imageResult{origURL: imgURL, outcome: outcomeFailedVerify}
+		}
+
+		verification, err = p.verifier.VerifyTranslatedImage(imgCtx, data, mimeType, translatedData, outMIME)
 		if err != nil {
-			p.logf("%s⚠️  retry verification failed [%s] (%v), keeping original\n", prefix, meta, err)
-			return imageResult{origURL: imgURL, outcome: outcomeFailedVerify}
-		}
-		if verification.HasChineseText {
-			p.logf("%s⚠️  generated image still contains Chinese text after retry (%s), keeping original\n", prefix, verification.Reason)
-			return imageResult{origURL: imgURL, outcome: outcomeFailedVerify}
-		}
-		if !verification.PreservesContent {
-			reason := verification.Reason
-			if reason == "" {
-				reason = "missing elements"
+			if p.isBudgetError(ctx, imgCtx, imgStart, err) {
+				p.logf("%s⚠️  image time budget (%v) exceeded during retry verification [%s], keeping original\n", prefix, p.imageTimeBudget, meta)
+			} else {
+				p.logf("%s⚠️  retry verification failed [%s] (%v), keeping original\n", prefix, meta, err)
 			}
-			p.logf("%s⚠️  generated image lost content after retry (%s), keeping original\n", prefix, reason)
+			return imageResult{origURL: imgURL, outcome: outcomeFailedVerify}
+		}
+		if !verification.Passed() {
+			p.logf("%s⚠️  generated image failed verification after retry (%s), keeping original\n", prefix, buildVerificationFeedback(verification))
 			return imageResult{origURL: imgURL, outcome: outcomeFailedVerify}
 		}
 	}
 
 	objectName := BuildObjectName(articleID, imgURL, outMIME)
-	newURL, err := p.uploadWithRetry(ctx, prefix, objectName, translatedData, outMIME)
+	newURL, err := p.uploadWithRetry(imgCtx, prefix, objectName, translatedData, outMIME)
 	if err != nil {
-		p.logf("%s⚠️  upload failed [%s] (%v), keeping original\n", prefix, meta, err)
+		if p.isBudgetError(ctx, imgCtx, imgStart, err) {
+			p.logf("%s⚠️  image time budget (%v) exceeded during upload [%s], keeping original\n", prefix, p.imageTimeBudget, meta)
+		} else {
+			p.logf("%s⚠️  upload failed [%s] (%v), keeping original\n", prefix, meta, err)
+		}
 		return imageResult{origURL: imgURL, outcome: outcomeFailedUpload}
 	}
 
-	p.logf("%s✅ replaced [%s, %v]\n", prefix, meta, time.Since(imgStart).Round(time.Millisecond))
+	p.logf("%s✅ replaced [%s, %v]\n", prefix, meta, p.currentTime().Sub(imgStart).Round(time.Millisecond))
 	return imageResult{
 		origURL: imgURL,
 		newURL:  newURL,
 		outcome: outcomeReplaced,
 	}
+}
+
+func (p *Processor) isBudgetError(parentCtx, imgCtx context.Context, start time.Time, err error) bool {
+	if p.imageTimeBudget <= 0 || parentCtx.Err() != nil {
+		return false
+	}
+	if p.budgetExceeded(start) {
+		return true
+	}
+	return errors.Is(err, context.DeadlineExceeded) && imgCtx.Err() == context.DeadlineExceeded
 }
 
 func (p *Processor) checkCache(ctx context.Context, articleID int, imgURL string) (string, bool) {
@@ -676,7 +827,13 @@ func buildVerificationFeedback(v gemini.Verification) string {
 		parts = append(parts, "still contains untranslated Chinese characters")
 	}
 	if !v.PreservesContent {
-		parts = append(parts, "missing or altered visual elements")
+		parts = append(parts, "missing, altered, or rewritten content/visual elements")
+	}
+	if v.HasGarbledText {
+		parts = append(parts, "contains garbled, misspelled, or repeated text")
+	}
+	if v.HasCroppedText {
+		parts = append(parts, "contains cropped or clipped text")
 	}
 	if reason := strings.TrimSpace(v.Reason); reason != "" {
 		parts = append(parts, reason)
@@ -696,9 +853,9 @@ func formatImageMeta(w, h int, hasDims bool, byteLen int, mimeType string) strin
 }
 
 func printImageStatsSummary(s Stats) {
-	fmt.Printf("  📊 Images summary: total=%d, replaced=%d, skipped=%d (cached=%d, no-chinese=%d, too-dense=%d, small=%d, gif=%d, svg=%d), failed=%d (download=%d, detect=%d, generate=%d, verify=%d, upload=%d)\n",
+	fmt.Printf("  📊 Images summary: total=%d, replaced=%d, skipped=%d (cached=%d, no-chinese=%d, dense=%d, too-dense=%d, small=%d, gif=%d, svg=%d), failed=%d (download=%d, detect=%d, generate=%d, verify=%d, upload=%d)\n",
 		s.Total, s.Replaced,
-		s.SkippedTotal(), s.SkippedCached, s.SkippedNoChinese, s.SkippedTooDense, s.SkippedTooSmall, s.SkippedGIF, s.SkippedSVG,
+		s.SkippedTotal(), s.SkippedCached, s.SkippedNoChinese, s.SkippedDense, s.SkippedTooDense, s.SkippedTooSmall, s.SkippedGIF, s.SkippedSVG,
 		s.FailedTotal(), s.FailedDownload, s.FailedDetect, s.FailedGenerate, s.FailedVerify, s.FailedUpload,
 	)
 }

@@ -65,6 +65,16 @@ func TestParseChineseDetectionJSON(t *testing.T) {
 		wantErr bool
 	}{
 		{
+			name: "true json with char count and image type",
+			raw:  `{"has_chinese_text": true, "chinese_char_count": 25, "image_type": "terminal_screenshot"}`,
+			want: Detection{HasChinese: true, ChineseChars: 25, ImageType: ImageTypeTerminalScreenshot},
+		},
+		{
+			name: "image type normalized to lowercase trimmed",
+			raw:  `{"has_chinese_text": true, "chinese_char_count": 10, "image_type": "  Code_Screenshot "}`,
+			want: Detection{HasChinese: true, ChineseChars: 10, ImageType: ImageTypeCodeScreenshot},
+		},
+		{
 			name: "true json with char count",
 			raw:  `{"has_chinese_text": true, "chinese_char_count": 25}`,
 			want: Detection{HasChinese: true, ChineseChars: 25},
@@ -371,6 +381,46 @@ func TestExtractImageFromResponse(t *testing.T) {
 		}
 	})
 
+	t.Run("MAX_TOKENS with no image returns maxTokensDegradableError", func(t *testing.T) {
+		resp := &genai.GenerateContentResponse{
+			Candidates: []*genai.Candidate{
+				{
+					FinishReason: genai.FinishReasonMaxTokens,
+					Content: &genai.Content{
+						Parts: []*genai.Part{{Text: "thinking overflow", Thought: true}},
+					},
+				},
+			},
+		}
+		_, _, err := extractImageFromResponse(resp)
+		if err == nil {
+			t.Fatal("expected error for MAX_TOKENS without image")
+		}
+		var maxTok *maxTokensDegradableError
+		if !errors.As(err, &maxTok) {
+			t.Errorf("expected maxTokensDegradableError, got %T: %v", err, err)
+		}
+		if isRetryableError(context.Background(), err) {
+			t.Error("MAX_TOKENS without image should degrade immediately instead of identical retry")
+		}
+		if isNonDegradableError(context.Background(), err) {
+			t.Error("MAX_TOKENS without image must be degradable")
+		}
+	})
+
+	t.Run("MAX_TOKENS with nil content returns maxTokensDegradableError", func(t *testing.T) {
+		resp := &genai.GenerateContentResponse{
+			Candidates: []*genai.Candidate{
+				{FinishReason: genai.FinishReasonMaxTokens},
+			},
+		}
+		_, _, err := extractImageFromResponse(resp)
+		var maxTok *maxTokensDegradableError
+		if !errors.As(err, &maxTok) {
+			t.Errorf("expected maxTokensDegradableError, got %T: %v", err, err)
+		}
+	})
+
 	t.Run("skips thought part and returns inline image data", func(t *testing.T) {
 		resp := &genai.GenerateContentResponse{
 			Candidates: []*genai.Candidate{
@@ -444,6 +494,16 @@ func TestParseVerificationJSON(t *testing.T) {
 			want: Verification{HasChineseText: false, PreservesContent: false, Reason: "right sidebar removed"},
 		},
 		{
+			name: "garbled text detected",
+			raw:  `{"has_chinese_text": false, "preserves_content": true, "has_garbled_text": true, "has_cropped_text": false, "reason": "repeated words 'tryou to'"}`,
+			want: Verification{HasChineseText: false, PreservesContent: true, HasGarbledText: true, HasCroppedText: false, Reason: "repeated words 'tryou to'"},
+		},
+		{
+			name: "cropped text detected",
+			raw:  `{"has_chinese_text": false, "preserves_content": true, "has_garbled_text": false, "has_cropped_text": true, "reason": "right pane clipped"}`,
+			want: Verification{HasChineseText: false, PreservesContent: true, HasGarbledText: false, HasCroppedText: true, Reason: "right pane clipped"},
+		},
+		{
 			name: "wrapped in json markdown fence",
 			raw:  "```json\n{\"has_chinese_text\": false, \"preserves_content\": true, \"reason\": \"ok\"}\n```",
 			want: Verification{HasChineseText: false, PreservesContent: true, Reason: "ok"},
@@ -474,6 +534,28 @@ func TestParseVerificationJSON(t *testing.T) {
 			}
 			if got != tt.want {
 				t.Errorf("parseVerificationJSON(%q) = %+v, want %+v", tt.raw, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestVerificationPassed(t *testing.T) {
+	tests := []struct {
+		name string
+		v    Verification
+		want bool
+	}{
+		{"clean pass", Verification{PreservesContent: true}, true},
+		{"has Chinese text", Verification{HasChineseText: true, PreservesContent: true}, false},
+		{"lost content", Verification{PreservesContent: false}, false},
+		{"has garbled text", Verification{PreservesContent: true, HasGarbledText: true}, false},
+		{"has cropped text", Verification{PreservesContent: true, HasCroppedText: true}, false},
+		{"all defects", Verification{HasChineseText: true, PreservesContent: false, HasGarbledText: true, HasCroppedText: true}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.v.Passed(); got != tt.want {
+				t.Errorf("Verification%+v.Passed() = %v, want %v", tt.v, got, tt.want)
 			}
 		})
 	}
@@ -682,6 +764,107 @@ func TestClientImageRetryDegradationAndTimeout(t *testing.T) {
 		_, err = c.DetectChineseText(context.Background(), []byte("fake"), "image/png")
 		if err == nil || !errors.Is(err, context.DeadlineExceeded) {
 			t.Errorf("expected DeadlineExceeded error, got %v", err)
+		}
+	})
+
+	t.Run("TranslateImageWithFeedback degrades prompt and size immediately on MAX_TOKENS", func(t *testing.T) {
+		type seenReq struct {
+			size   string
+			prompt string
+		}
+		var seen []seenReq
+		imgPayload := base64.StdEncoding.EncodeToString([]byte("degraded-png"))
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var reqBody map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&reqBody)
+
+			var req seenReq
+			if genCfg, ok := reqBody["generationConfig"].(map[string]any); ok {
+				if imgCfg, ok := genCfg["imageConfig"].(map[string]any); ok {
+					if s, ok := imgCfg["imageSize"].(string); ok {
+						req.size = s
+					}
+				}
+			}
+			if contents, ok := reqBody["contents"].([]any); ok && len(contents) > 0 {
+				if c0, ok := contents[0].(map[string]any); ok {
+					if parts, ok := c0["parts"].([]any); ok {
+						for _, p := range parts {
+							if pm, ok := p.(map[string]any); ok {
+								if txt, ok := pm["text"].(string); ok {
+									req.prompt = txt
+								}
+							}
+						}
+					}
+				}
+			}
+			seen = append(seen, req)
+
+			w.Header().Set("Content-Type", "application/json")
+			if len(seen) == 1 {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"candidates": []map[string]any{
+						{
+							"finishReason": "MAX_TOKENS",
+							"content": map[string]any{
+								"role":  "model",
+								"parts": []map[string]any{{"text": "thinking...", "thought": true}},
+							},
+						},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"candidates": []map[string]any{
+					{
+						"finishReason": "STOP",
+						"content": map[string]any{
+							"role": "model",
+							"parts": []map[string]any{
+								{"inlineData": map[string]any{"mimeType": "image/png", "data": imgPayload}},
+							},
+						},
+					},
+				},
+			})
+		}))
+		defer srv.Close()
+
+		c, err := NewClientWithConfig(context.Background(), &genai.ClientConfig{
+			APIKey:      "test-key",
+			Backend:     genai.BackendGeminiAPI,
+			HTTPClient:  srv.Client(),
+			HTTPOptions: genai.HTTPOptions{BaseURL: srv.URL, APIVersion: "v1beta"},
+		})
+		if err != nil {
+			t.Fatalf("NewClientWithConfig: %v", err)
+		}
+		// Even with maxRetries=3, MAX_TOKENS must NOT repeat the identical request.
+		c.SetRetryConfig(3, 0)
+		c.SetSleepFunc(func(_ context.Context, _ time.Duration) error { return nil })
+
+		largePNG := makeTestPNG(t, 1600, 900)
+		got, outMIME, err := c.TranslateImageWithFeedback(context.Background(), largePNG, "image/png", "fix cropped pane")
+		if err != nil {
+			t.Fatalf("TranslateImageWithFeedback unexpected error: %v", err)
+		}
+		if string(got) != "degraded-png" || outMIME != "image/png" {
+			t.Errorf("got (%q, %q), want (degraded-png, image/png)", string(got), outMIME)
+		}
+		if len(seen) != 2 {
+			t.Fatalf("expected exactly 2 calls (no identical retry on MAX_TOKENS), got %d", len(seen))
+		}
+		if seen[0].size != "2K" || seen[1].size != "1K" {
+			t.Errorf("expected size degradation [2K -> 1K], got [%q -> %q]", seen[0].size, seen[1].size)
+		}
+		if len(seen[1].prompt) >= len(seen[0].prompt) {
+			t.Errorf("expected degraded prompt to be shorter: len(%d) >= len(%d)", len(seen[1].prompt), len(seen[0].prompt))
+		}
+		if !strings.Contains(seen[1].prompt, "fix cropped pane") {
+			t.Errorf("expected feedback preserved in compact prompt, got %q", seen[1].prompt)
 		}
 	})
 }

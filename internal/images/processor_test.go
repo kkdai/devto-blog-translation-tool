@@ -517,7 +517,7 @@ func TestProcessor_DownloadResilienceAndSkipping(t *testing.T) {
 			&mockUploader{fn: func(_ context.Context, objectName string, _ []byte, _ string) (string, error) {
 				return "https://storage.googleapis.com/b/" + objectName, nil
 			}},
-		).WithHTTPClient(server.Client()).WithMaxChineseChars(0)
+		).WithHTTPClient(server.Client()).WithMaxChineseChars(0).WithSkipDense(false)
 
 		if proc.MaxChineseChars() != 0 {
 			t.Fatalf("expected MaxChineseChars()==0, got %d", proc.MaxChineseChars())
@@ -1184,6 +1184,316 @@ func TestProcessor_ProcessTranslatedMarkdown(t *testing.T) {
 		}
 		if detectCalls.Load() != 0 {
 			t.Errorf("expected 0 detect calls on count mismatch, got %d", detectCalls.Load())
+		}
+	})
+}
+
+func TestProcessor_DenseAndScreenshotSkipping(t *testing.T) {
+	png1MP := encodeTestPNG(t, 1000, 1000)
+	png16x9 := encodeTestPNG(t, 1600, 900)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		switch r.URL.Path {
+		case "/1mp.png":
+			_, _ = w.Write(png1MP)
+		default:
+			_, _ = w.Write(png16x9)
+		}
+	}))
+	defer server.Close()
+
+	t.Run("skips terminal and code screenshots by image_type even with few chars", func(t *testing.T) {
+		for _, imgType := range []string{
+			gemini.ImageTypeTerminalScreenshot,
+			gemini.ImageTypeCodeScreenshot,
+			"terminal",
+			"code",
+		} {
+			t.Run(imgType, func(t *testing.T) {
+				translateCalled := false
+				uploadCalled := false
+				proc := NewProcessor(
+					&mockDetector{fn: func(_ context.Context, _ []byte, _ string) (gemini.Detection, error) {
+						return gemini.Detection{HasChinese: true, ChineseChars: 25, ImageType: imgType}, nil
+					}},
+					&mockTranslator{fn: func(_ context.Context, _ []byte, _ string) ([]byte, string, error) {
+						translateCalled = true
+						return png1MP, "image/png", nil
+					}},
+					&mockVerifier{fn: func(_ context.Context, _ []byte, _ string, _ []byte, _ string) (gemini.Verification, error) {
+						return gemini.Verification{PreservesContent: true}, nil
+					}},
+					&mockUploader{fn: func(_ context.Context, obj string, _ []byte, _ string) (string, error) {
+						uploadCalled = true
+						return "https://storage.googleapis.com/b/" + obj, nil
+					}},
+				).WithHTTPClient(server.Client()).WithRateLimit(0)
+
+				md := "![term](" + server.URL + "/1mp.png)"
+				got := proc.ProcessMarkdown(context.Background(), 10, md)
+				if got != md || translateCalled || uploadCalled {
+					t.Errorf("expected screenshot type %q to be skipped; translate=%v upload=%v", imgType, translateCalled, uploadCalled)
+				}
+				stats := proc.LastStats()
+				if stats.SkippedDense != 1 || stats.SkippedTotal() != 1 || stats.Replaced != 0 {
+					t.Errorf("unexpected stats for %q: %+v", imgType, stats)
+				}
+			})
+		}
+	})
+
+	t.Run("skips high chars-per-MP image regardless of image_type", func(t *testing.T) {
+		translateCalled := false
+		proc := NewProcessor(
+			&mockDetector{fn: func(_ context.Context, _ []byte, _ string) (gemini.Detection, error) {
+				return gemini.Detection{HasChinese: true, ChineseChars: 400, ImageType: gemini.ImageTypeUI}, nil
+			}},
+			&mockTranslator{fn: func(_ context.Context, _ []byte, _ string) ([]byte, string, error) {
+				translateCalled = true
+				return png1MP, "image/png", nil
+			}},
+			&mockVerifier{},
+			&mockUploader{},
+		).WithHTTPClient(server.Client()).WithRateLimit(0).WithMaxChineseChars(0).WithMaxCharsPerMP(300)
+
+		md := "![dense](" + server.URL + "/1mp.png)"
+		got := proc.ProcessMarkdown(context.Background(), 11, md)
+		if got != md || translateCalled {
+			t.Errorf("expected dense image to be skipped; translateCalled=%v", translateCalled)
+		}
+		if st := proc.LastStats(); st.SkippedDense != 1 || st.SkippedTooDense != 0 {
+			t.Errorf("expected SkippedDense=1 SkippedTooDense=0, got %+v", st)
+		}
+	})
+
+	t.Run("allows low-density diagram through", func(t *testing.T) {
+		proc := NewProcessor(
+			&mockDetector{fn: func(_ context.Context, _ []byte, _ string) (gemini.Detection, error) {
+				return gemini.Detection{HasChinese: true, ChineseChars: 80, ImageType: gemini.ImageTypeDiagram}, nil
+			}},
+			&mockTranslator{fn: func(_ context.Context, _ []byte, _ string) ([]byte, string, error) {
+				return png16x9, "image/png", nil
+			}},
+			&mockVerifier{fn: func(_ context.Context, _ []byte, _ string, _ []byte, _ string) (gemini.Verification, error) {
+				return gemini.Verification{PreservesContent: true}, nil
+			}},
+			&mockUploader{fn: func(_ context.Context, obj string, _ []byte, _ string) (string, error) {
+				return "https://storage.googleapis.com/b/" + obj, nil
+			}},
+		).WithHTTPClient(server.Client()).WithRateLimit(0).WithMaxCharsPerMP(300)
+
+		md := "![arch](" + server.URL + "/16x9.png)"
+		got := proc.ProcessMarkdown(context.Background(), 12, md)
+		if got == md {
+			t.Fatal("expected low-density diagram to be replaced")
+		}
+		if st := proc.LastStats(); st.Replaced != 1 || st.SkippedDense != 0 {
+			t.Errorf("unexpected stats: %+v", st)
+		}
+	})
+
+	t.Run("WithSkipDense(false) disables screenshot and density skip while keeping MaxChineseChars", func(t *testing.T) {
+		proc := NewProcessor(
+			&mockDetector{fn: func(_ context.Context, _ []byte, _ string) (gemini.Detection, error) {
+				return gemini.Detection{HasChinese: true, ChineseChars: 400, ImageType: gemini.ImageTypeTerminalScreenshot}, nil
+			}},
+			&mockTranslator{fn: func(_ context.Context, _ []byte, _ string) ([]byte, string, error) {
+				return png1MP, "image/png", nil
+			}},
+			&mockVerifier{fn: func(_ context.Context, _ []byte, _ string, _ []byte, _ string) (gemini.Verification, error) {
+				return gemini.Verification{PreservesContent: true}, nil
+			}},
+			&mockUploader{fn: func(_ context.Context, obj string, _ []byte, _ string) (string, error) {
+				return "https://storage.googleapis.com/b/" + obj, nil
+			}},
+		).WithHTTPClient(server.Client()).WithRateLimit(0).WithSkipDense(false).WithMaxChineseChars(0)
+
+		if proc.SkipDense() {
+			t.Fatal("expected SkipDense()==false")
+		}
+		md := "![term](" + server.URL + "/1mp.png)"
+		got := proc.ProcessMarkdown(context.Background(), 13, md)
+		if got == md || proc.LastStats().Replaced != 1 {
+			t.Errorf("expected screenshot to be replaced when SkipDense=false and MaxChineseChars=0; stats=%+v", proc.LastStats())
+		}
+	})
+}
+
+func TestProcessor_VerificationGarbledAndCropped(t *testing.T) {
+	validPNG := encodeTestPNG(t, 200, 150)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(validPNG)
+	}))
+	defer server.Close()
+
+	cases := []struct {
+		name         string
+		v            gemini.Verification
+		wantFeedback string
+	}{
+		{
+			name:         "garbled text rejected and never passed",
+			v:            gemini.Verification{PreservesContent: true, HasGarbledText: true, Reason: "repeated 'tryou to'"},
+			wantFeedback: "garbled",
+		},
+		{
+			name:         "cropped text rejected and never passed",
+			v:            gemini.Verification{PreservesContent: true, HasCroppedText: true, Reason: "right edge clipped"},
+			wantFeedback: "cropped",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotFeedback string
+			verifyCalls := 0
+			uploadCalled := false
+
+			proc := NewProcessor(
+				&mockDetector{fn: func(_ context.Context, _ []byte, _ string) (gemini.Detection, error) {
+					return gemini.Detection{HasChinese: true, ChineseChars: 20}, nil
+				}},
+				&mockFeedbackTranslator{
+					fn: func(_ context.Context, _ []byte, _ string) ([]byte, string, error) {
+						return validPNG, "image/png", nil
+					},
+					feedbackFn: func(_ context.Context, _ []byte, _ string, feedback string) ([]byte, string, error) {
+						gotFeedback = feedback
+						return validPNG, "image/png", nil
+					},
+				},
+				&mockVerifier{fn: func(_ context.Context, _ []byte, _ string, _ []byte, _ string) (gemini.Verification, error) {
+					verifyCalls++
+					return tc.v, nil
+				}},
+				&mockUploader{fn: func(_ context.Context, _ string, _ []byte, _ string) (string, error) {
+					uploadCalled = true
+					return "", nil
+				}},
+			).WithHTTPClient(server.Client()).WithRateLimit(0)
+
+			md := "![img](" + server.URL + "/a.png)"
+			got := proc.ProcessMarkdown(context.Background(), 20, md)
+			if got != md || uploadCalled {
+				t.Errorf("defective image must never be uploaded/replaced; uploadCalled=%v", uploadCalled)
+			}
+			if verifyCalls != 2 {
+				t.Errorf("expected 2 verify calls, got %d", verifyCalls)
+			}
+			if !strings.Contains(strings.ToLower(gotFeedback), tc.wantFeedback) {
+				t.Errorf("expected feedback to mention %q, got %q", tc.wantFeedback, gotFeedback)
+			}
+			if st := proc.LastStats(); st.FailedVerify != 1 || st.Replaced != 0 {
+				t.Errorf("expected FailedVerify=1 Replaced=0, got %+v", st)
+			}
+		})
+	}
+}
+
+func TestProcessor_ImageTimeBudgetWithFakeClock(t *testing.T) {
+	validPNG := encodeTestPNG(t, 200, 150)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(validPNG)
+	}))
+	defer server.Close()
+
+	t.Run("stops before retry when fake clock exceeds budget", func(t *testing.T) {
+		var mu sync.Mutex
+		now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		advance := func(d time.Duration) {
+			mu.Lock()
+			now = now.Add(d)
+			mu.Unlock()
+		}
+		clock := func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		}
+
+		genCalls := 0
+		verifyCalls := 0
+		uploadCalled := false
+
+		proc := NewProcessor(
+			&mockDetector{fn: func(_ context.Context, _ []byte, _ string) (gemini.Detection, error) {
+				advance(30 * time.Second)
+				return gemini.Detection{HasChinese: true, ChineseChars: 20}, nil
+			}},
+			&mockTranslator{fn: func(_ context.Context, _ []byte, _ string) ([]byte, string, error) {
+				genCalls++
+				advance(3 * time.Minute)
+				return validPNG, "image/png", nil
+			}},
+			&mockVerifier{fn: func(_ context.Context, _ []byte, _ string, _ []byte, _ string) (gemini.Verification, error) {
+				verifyCalls++
+				advance(2 * time.Minute) // total 5m30s > 5m budget
+				return gemini.Verification{PreservesContent: true, HasGarbledText: true, Reason: "garbled"}, nil
+			}},
+			&mockUploader{fn: func(_ context.Context, _ string, _ []byte, _ string) (string, error) {
+				uploadCalled = true
+				return "", nil
+			}},
+		).WithHTTPClient(server.Client()).
+			WithRateLimit(0).
+			WithImageTimeBudget(5 * time.Minute).
+			WithClockFunc(clock)
+
+		md := "![img](" + server.URL + "/a.png)"
+		got := proc.ProcessMarkdown(context.Background(), 30, md)
+		if got != md || uploadCalled {
+			t.Errorf("expected original kept on budget exhaustion; uploadCalled=%v", uploadCalled)
+		}
+		if genCalls != 1 || verifyCalls != 1 {
+			t.Errorf("expected 1 generate and 1 verify (no retry after budget exceeded), got gen=%d verify=%d", genCalls, verifyCalls)
+		}
+		if st := proc.LastStats(); st.FailedVerify != 1 || st.Replaced != 0 {
+			t.Errorf("expected FailedVerify=1 Replaced=0, got %+v", st)
+		}
+	})
+
+	t.Run("stops before generation when detection already exceeded budget", func(t *testing.T) {
+		var mu sync.Mutex
+		now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		clock := func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		}
+
+		genCalled := false
+		proc := NewProcessor(
+			&mockDetector{fn: func(_ context.Context, _ []byte, _ string) (gemini.Detection, error) {
+				mu.Lock()
+				now = now.Add(6 * time.Minute)
+				mu.Unlock()
+				return gemini.Detection{HasChinese: true, ChineseChars: 20}, nil
+			}},
+			&mockTranslator{fn: func(_ context.Context, _ []byte, _ string) ([]byte, string, error) {
+				genCalled = true
+				return validPNG, "image/png", nil
+			}},
+			&mockVerifier{},
+			&mockUploader{},
+		).WithHTTPClient(server.Client()).
+			WithRateLimit(0).
+			WithImageTimeBudget(5 * time.Minute).
+			WithClockFunc(clock)
+
+		if proc.ImageTimeBudget() != 5*time.Minute {
+			t.Fatalf("expected ImageTimeBudget=5m, got %v", proc.ImageTimeBudget())
+		}
+
+		md := "![img](" + server.URL + "/a.png)"
+		got := proc.ProcessMarkdown(context.Background(), 31, md)
+		if got != md || genCalled {
+			t.Errorf("expected generation skipped when budget exceeded; genCalled=%v", genCalled)
+		}
+		if st := proc.LastStats(); st.FailedGenerate != 1 {
+			t.Errorf("expected FailedGenerate=1, got %+v", st)
 		}
 	})
 }
