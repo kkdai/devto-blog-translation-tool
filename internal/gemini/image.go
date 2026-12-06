@@ -230,12 +230,12 @@ func fitDimensions(w, h, maxDim int) (int, int) {
 	return newW, maxDim
 }
 
-func truncateSnippet(s string, maxLen int) string {
+func truncateSnippet(s string) string {
 	s = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, "\n", " "), "\r", " "))
-	if len(s) <= maxLen {
+	if len(s) <= maxDiagnosticSnippetLen {
 		return s
 	}
-	return s[:maxLen] + "..."
+	return s[:maxDiagnosticSnippetLen] + "..."
 }
 
 func isBlockingFinishReason(reason genai.FinishReason) bool {
@@ -258,7 +258,7 @@ func formatPromptFeedback(fb *genai.GenerateContentResponsePromptFeedback) strin
 		return ""
 	}
 	if fb.BlockReasonMessage != "" {
-		return fmt.Sprintf("blockReason=%s (%s)", fb.BlockReason, truncateSnippet(fb.BlockReasonMessage, maxDiagnosticSnippetLen))
+		return fmt.Sprintf("blockReason=%s (%s)", fb.BlockReason, truncateSnippet(fb.BlockReasonMessage))
 	}
 	return fmt.Sprintf("blockReason=%s", fb.BlockReason)
 }
@@ -361,7 +361,7 @@ func parseChineseDetectionJSON(raw string) (Detection, error) {
 
 	var result chineseDetectionResult
 	if err := json.Unmarshal([]byte(cleaned), &result); err != nil {
-		return Detection{}, fmt.Errorf("invalid detection JSON (%v): %q", err, truncateSnippet(cleaned, maxDiagnosticSnippetLen))
+		return Detection{}, fmt.Errorf("invalid detection JSON (%w): %q", err, truncateSnippet(cleaned))
 	}
 	if result.ChineseCharCount < 0 {
 		result.ChineseCharCount = 0
@@ -433,7 +433,7 @@ func parseVerificationJSON(raw string) (Verification, error) {
 
 	var result verificationResult
 	if err := json.Unmarshal([]byte(cleaned), &result); err != nil {
-		return Verification{}, fmt.Errorf("invalid verification JSON (%v): %q", err, truncateSnippet(cleaned, maxDiagnosticSnippetLen))
+		return Verification{}, fmt.Errorf("invalid verification JSON (%w): %q", err, truncateSnippet(cleaned))
 	}
 	return Verification{
 		HasChineseText:   result.HasChineseText,
@@ -512,7 +512,7 @@ func extractImageFromResponse(resp *genai.GenerateContentResponse) ([]byte, stri
 		}
 	}
 
-	textSnippet := truncateSnippet(extractTextParts(resp), maxDiagnosticSnippetLen)
+	textSnippet := truncateSnippet(extractTextParts(resp))
 	detail := fmt.Sprintf("finishReason=%s", cand.FinishReason)
 	if textSnippet != "" {
 		detail = fmt.Sprintf("%s, text=%q", detail, textSnippet)
