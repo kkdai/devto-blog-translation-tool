@@ -18,9 +18,8 @@
    ```
 2. 寫一份只含圖片的 markdown（URL 指向 `http://127.0.0.1:8765/xxx.png`）。
 3. 以 Go 小程式或 `go test` 風格呼叫 `images.NewProcessor(...)`，uploader 用「寫到本機目錄」的假 Uploader（把 bytes 存成檔案、回傳 `file://` 路徑），**不要使用 GCS uploader**。
-4. 用環境變數執行（key 由你手動帶入）：
+4. 先在 shell 設定 Gemini 金鑰環境變數（`GEMINI_API_KEY`，不要寫進檔案），再執行：
    ```bash
-   export GEMINI_API_KEY=...            # 不要留在檔案
    # 預設行為：密度/類型自動保留原圖
    go run ./your-smoke-main.go
    # 關閉密度跳過，觀察舊行為與品質差異

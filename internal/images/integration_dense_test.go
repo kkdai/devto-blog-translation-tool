@@ -51,19 +51,19 @@ func detectJSON(chars int, imageType string) string {
 	return fmt.Sprintf(`{"has_chinese_text": true, "chinese_char_count": %d, "image_type": %q}`, chars, imageType)
 }
 
-func verifyJSON(chinese, preserves, garbled, cropped bool, reason string) string {
-	return fmt.Sprintf(`{"has_chinese_text": %t, "preserves_content": %t, "has_garbled_text": %t, "has_cropped_text": %t, "reason": %q}`,
-		chinese, preserves, garbled, cropped, reason)
+func verifyJSON(garbled, cropped bool, reason string) string {
+	return fmt.Sprintf(`{"has_chinese_text": false, "preserves_content": true, "has_garbled_text": %t, "has_cropped_text": %t, "reason": %q}`,
+		garbled, cropped, reason)
 }
 
 // ---------- helpers ----------
 
-func denseSetup(t *testing.T, w, h int) (md string, orig, generated []byte) {
+func denseSetup(t *testing.T, w, h int) (md string, generated []byte) {
 	t.Helper()
-	orig = pngBytes(t, w, h, false)
+	orig := pngBytes(t, w, h, false)
 	generated = pngBytes(t, 40, 30, false)
 	srv := newImageServer(t, map[string]file{"/s.png": {"image/png", orig}})
-	return fmt.Sprintf("# T\n\n![s](%s/s.png)\n", srv.URL), orig, generated
+	return fmt.Sprintf("# T\n\n![s](%s/s.png)\n", srv.URL), generated
 }
 
 func newDenseProcessor(t *testing.T, up *fakeUploader) *images.Processor {
@@ -77,7 +77,7 @@ func kindCount(g *fakeGemini, k string) int { return len(g.of(k)) }
 func TestDense_TerminalScreenshotKeepsOriginal(t *testing.T) {
 	for _, typ := range []string{"terminal_screenshot", "code_screenshot"} {
 		t.Run(typ, func(t *testing.T) {
-			md, _, gen := denseSetup(t, 800, 600)
+			md, gen := denseSetup(t, 800, 600)
 			gem := newFakeGemini(t, func(_ int, r gemReq) gemResp {
 				switch r.Kind {
 				case "detect":
@@ -85,7 +85,7 @@ func TestDense_TerminalScreenshotKeepsOriginal(t *testing.T) {
 				case "generate":
 					return imageResp(gen)
 				}
-				return textResp(verifyJSON(false, true, false, false, "ok"))
+				return textResp(verifyJSON(false, false, "ok"))
 			})
 			up := &fakeUploader{}
 			p := withSkipDense(newDenseProcessor(t, up), true)
@@ -110,7 +110,7 @@ func TestDense_TerminalScreenshotKeepsOriginal(t *testing.T) {
 
 // ① (b) density by chars per megapixel, regardless of declared type.
 func TestDense_HighDensityByAreaKeepsOriginal(t *testing.T) {
-	md, _, gen := denseSetup(t, 1000, 1000) // 1 MP
+	md, gen := denseSetup(t, 1000, 1000) // 1 MP
 	gem := newFakeGemini(t, func(_ int, r gemReq) gemResp {
 		switch r.Kind {
 		case "detect":
@@ -118,7 +118,7 @@ func TestDense_HighDensityByAreaKeepsOriginal(t *testing.T) {
 		case "generate":
 			return imageResp(gen)
 		}
-		return textResp(verifyJSON(false, true, false, false, "ok"))
+		return textResp(verifyJSON(false, false, "ok"))
 	})
 	p := withDensity(withSkipDense(newDenseProcessor(t, &fakeUploader{}), true), 300)
 	out, _ := run(t, p, md)
@@ -132,7 +132,7 @@ func TestDense_HighDensityByAreaKeepsOriginal(t *testing.T) {
 
 // ② low-density diagram still redrawn.
 func TestDense_LowDensityStillRedrawn(t *testing.T) {
-	md, _, gen := denseSetup(t, 1600, 900)
+	md, gen := denseSetup(t, 1600, 900)
 	gem := newFakeGemini(t, func(_ int, r gemReq) gemResp {
 		switch r.Kind {
 		case "detect":
@@ -140,7 +140,7 @@ func TestDense_LowDensityStillRedrawn(t *testing.T) {
 		case "generate":
 			return imageResp(gen)
 		}
-		return textResp(verifyJSON(false, true, false, false, "ok"))
+		return textResp(verifyJSON(false, false, "ok"))
 	})
 	up := &fakeUploader{}
 	p := withDensity(withSkipDense(newDenseProcessor(t, up), true), 300)
@@ -156,13 +156,13 @@ func TestDense_LowDensityStillRedrawn(t *testing.T) {
 // ③ Verify flags garbled / repeated / cropped text -> retry, then keep original (never pass).
 func TestDense_VerifyDefectsExhaustedKeepsOriginal(t *testing.T) {
 	cases := map[string]string{
-		"garbled_repeated": verifyJSON(false, true, true, false, "repeated words 'tryou to'"),
-		"cropped":          verifyJSON(false, true, false, true, "text cropped at right edge"),
-		"both":             verifyJSON(false, true, true, true, "garbled and cropped"),
+		"garbled_repeated": verifyJSON(true, false, "repeated words 'tryou to'"),
+		"cropped":          verifyJSON(false, true, "text cropped at right edge"),
+		"both":             verifyJSON(true, true, "garbled and cropped"),
 	}
 	for name, v := range cases {
 		t.Run(name, func(t *testing.T) {
-			md, _, gen := denseSetup(t, 800, 600)
+			md, gen := denseSetup(t, 800, 600)
 			gem := newFakeGemini(t, func(_ int, r gemReq) gemResp {
 				switch r.Kind {
 				case "detect":
@@ -190,7 +190,7 @@ func TestDense_VerifyDefectsExhaustedKeepsOriginal(t *testing.T) {
 
 // ③ (b) first verify defective, retry clean -> replaced.
 func TestDense_VerifyDefectThenCleanReplaces(t *testing.T) {
-	md, _, gen := denseSetup(t, 800, 600)
+	md, gen := denseSetup(t, 800, 600)
 	newFakeGemini(t, func(n int, r gemReq) gemResp {
 		switch r.Kind {
 		case "detect":
@@ -199,9 +199,9 @@ func TestDense_VerifyDefectThenCleanReplaces(t *testing.T) {
 			return imageResp(gen)
 		}
 		if n == 1 {
-			return textResp(verifyJSON(false, true, true, false, "garbled"))
+			return textResp(verifyJSON(true, false, "garbled"))
 		}
-		return textResp(verifyJSON(false, true, false, false, "ok"))
+		return textResp(verifyJSON(false, false, "ok"))
 	})
 	up := &fakeUploader{}
 	p := withSkipDense(newDenseProcessor(t, up), true)
@@ -213,7 +213,7 @@ func TestDense_VerifyDefectThenCleanReplaces(t *testing.T) {
 
 // ④ MAX_TOKENS without image -> degraded retry (not identical request) -> success.
 func TestDense_MaxTokensDegradesAndSucceeds(t *testing.T) {
-	md, _, gen := denseSetup(t, 1600, 900)
+	md, gen := denseSetup(t, 1600, 900)
 	gem := newFakeGemini(t, func(n int, r gemReq) gemResp {
 		switch r.Kind {
 		case "detect":
@@ -224,7 +224,7 @@ func TestDense_MaxTokensDegradesAndSucceeds(t *testing.T) {
 			}
 			return imageResp(gen)
 		}
-		return textResp(verifyJSON(false, true, false, false, "ok"))
+		return textResp(verifyJSON(false, false, "ok"))
 	})
 	up := &fakeUploader{}
 	p := withSkipDense(newDenseProcessor(t, up), true)
@@ -247,7 +247,7 @@ func TestDense_MaxTokensDegradesAndSucceeds(t *testing.T) {
 
 // ⑤ total per-image retry budget reached -> keep original, bounded calls, fast.
 func TestDense_TimeBudgetKeepsOriginal(t *testing.T) {
-	md, _, gen := denseSetup(t, 800, 600)
+	md, gen := denseSetup(t, 800, 600)
 	var gens int32
 	gem := newFakeGemini(t, func(_ int, r gemReq) gemResp {
 		switch r.Kind {
@@ -258,7 +258,7 @@ func TestDense_TimeBudgetKeepsOriginal(t *testing.T) {
 			time.Sleep(15 * time.Millisecond) // real elapsed time against a tiny budget
 			return imageResp(gen)
 		}
-		return textResp(verifyJSON(false, true, true, false, "garbled")) // always fail -> would retry
+		return textResp(verifyJSON(true, false, "garbled")) // always fail -> would retry
 	})
 	up := &fakeUploader{}
 	p := withRetryBudget(withSkipDense(newDenseProcessor(t, up), true), 5*time.Millisecond)
@@ -284,7 +284,7 @@ func TestDense_TimeBudgetKeepsOriginal(t *testing.T) {
 
 // ⑥ density skip disabled -> previous behaviour restored (screenshot is redrawn).
 func TestDense_SkipDisabledRestoresBehaviour(t *testing.T) {
-	md, _, gen := denseSetup(t, 800, 600)
+	md, gen := denseSetup(t, 800, 600)
 	gem := newFakeGemini(t, func(_ int, r gemReq) gemResp {
 		switch r.Kind {
 		case "detect":
@@ -292,7 +292,7 @@ func TestDense_SkipDisabledRestoresBehaviour(t *testing.T) {
 		case "generate":
 			return imageResp(gen)
 		}
-		return textResp(verifyJSON(false, true, false, false, "ok"))
+		return textResp(verifyJSON(false, false, "ok"))
 	})
 	up := &fakeUploader{}
 	p := withSkipDense(newDenseProcessor(t, up), false)
@@ -307,7 +307,7 @@ func TestDense_SkipDisabledRestoresBehaviour(t *testing.T) {
 
 // ⑥ (b) legacy IMAGE_MAX_CHINESE_CHARS cap stays compatible (TooDense) even with skip off.
 func TestDense_LegacyCharCapStillWorks(t *testing.T) {
-	md, _, gen := denseSetup(t, 800, 600)
+	md, gen := denseSetup(t, 800, 600)
 	gem := newFakeGemini(t, func(_ int, r gemReq) gemResp {
 		switch r.Kind {
 		case "detect":
@@ -315,7 +315,7 @@ func TestDense_LegacyCharCapStillWorks(t *testing.T) {
 		case "generate":
 			return imageResp(gen)
 		}
-		return textResp(verifyJSON(false, true, false, false, "ok"))
+		return textResp(verifyJSON(false, false, "ok"))
 	})
 	p := withSkipDense(newDenseProcessor(t, &fakeUploader{}), false).WithMaxChineseChars(120)
 	run(t, p, md)
@@ -326,7 +326,7 @@ func TestDense_LegacyCharCapStillWorks(t *testing.T) {
 
 // Missing image_type / new verify fields (old-style responses) must not break the pipeline.
 func TestDense_BackwardCompatibleResponses(t *testing.T) {
-	md, _, gen := denseSetup(t, 800, 600)
+	md, gen := denseSetup(t, 800, 600)
 	newFakeGemini(t, happy(gen)) // detectChinese / verifyOK without new fields
 	up := &fakeUploader{}
 	p := withSkipDense(newDenseProcessor(t, up), true)
