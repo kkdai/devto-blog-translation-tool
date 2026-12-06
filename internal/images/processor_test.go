@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/al03034132/devto-blog-translation-tool/internal/gemini"
 )
@@ -587,5 +588,147 @@ func TestProcessor_VerificationFeedbackRetrySucceeds(t *testing.T) {
 	stats := proc.LastStats()
 	if stats.Replaced != 1 || stats.FailedTotal() != 0 {
 		t.Errorf("unexpected stats: %+v", stats)
+	}
+}
+
+func TestMimeFromURL(t *testing.T) {
+	tests := []struct {
+		name   string
+		rawURL string
+		want   string
+	}{
+		{name: "png lowercase", rawURL: "https://example.com/a/b.png", want: "image/png"},
+		{name: "png uppercase with query", rawURL: "https://example.com/pic.PNG?w=800#frag", want: "image/png"},
+		{name: "jpg", rawURL: "https://example.com/photo.jpg", want: "image/jpeg"},
+		{name: "jpeg", rawURL: "https://example.com/photo.JPEG", want: "image/jpeg"},
+		{name: "webp", rawURL: "https://example.com/img.webp", want: "image/webp"},
+		{name: "gif", rawURL: "https://example.com/anim.gif", want: "image/gif"},
+		{name: "svg", rawURL: "https://example.com/icon.svg", want: "image/svg+xml"},
+		{name: "unsupported ext", rawURL: "https://example.com/pic.bmp", want: ""},
+		{name: "no ext", rawURL: "https://example.com/image", want: ""},
+		{name: "invalid URL", rawURL: "://bad-url", want: ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := mimeFromURL(tt.rawURL); got != tt.want {
+				t.Errorf("mimeFromURL(%q) = %q, want %q", tt.rawURL, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestProcessor_WithMinImageDimension(t *testing.T) {
+	smallPNG := encodeTestPNG(t, 40, 40)
+	medPNG := encodeTestPNG(t, 200, 150)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		switch r.URL.Path {
+		case "/small.png":
+			_, _ = w.Write(smallPNG)
+		case "/med.png":
+			_, _ = w.Write(medPNG)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	t.Run("custom positive threshold skips medium image and ignores negative value", func(t *testing.T) {
+		detectCalled := false
+		proc := NewProcessor(
+			&mockDetector{fn: func(_ context.Context, _ []byte, _ string) (gemini.Detection, error) {
+				detectCalled = true
+				return gemini.Detection{HasChinese: false}, nil
+			}},
+			&mockTranslator{fn: func(_ context.Context, _ []byte, _ string) ([]byte, string, error) { return nil, "", nil }},
+			&mockVerifier{fn: func(_ context.Context, _ []byte, _ string, _ []byte, _ string) (gemini.Verification, error) {
+				return gemini.Verification{}, nil
+			}},
+			&mockUploader{fn: func(_ context.Context, _ string, _ []byte, _ string) (string, error) { return "", nil }},
+		).WithHTTPClient(server.Client()).WithMinImageDimension(300).WithMinImageDimension(-5)
+
+		if proc.minImageDimension != 300 {
+			t.Fatalf("minImageDimension = %d, want 300", proc.minImageDimension)
+		}
+
+		_ = proc.ProcessMarkdown(context.Background(), 1, "![m]("+server.URL+"/med.png)")
+		if detectCalled {
+			t.Error("expected detector not to be called for image below minImageDimension")
+		}
+		if stats := proc.LastStats(); stats.SkippedTooSmall != 1 {
+			t.Errorf("expected SkippedTooSmall=1, got %+v", stats)
+		}
+	})
+
+	t.Run("zero disables small image skipping", func(t *testing.T) {
+		detectCalled := false
+		proc := NewProcessor(
+			&mockDetector{fn: func(_ context.Context, _ []byte, _ string) (gemini.Detection, error) {
+				detectCalled = true
+				return gemini.Detection{HasChinese: false}, nil
+			}},
+			&mockTranslator{fn: func(_ context.Context, _ []byte, _ string) ([]byte, string, error) { return nil, "", nil }},
+			&mockVerifier{fn: func(_ context.Context, _ []byte, _ string, _ []byte, _ string) (gemini.Verification, error) {
+				return gemini.Verification{}, nil
+			}},
+			&mockUploader{fn: func(_ context.Context, _ string, _ []byte, _ string) (string, error) { return "", nil }},
+		).WithHTTPClient(server.Client()).WithMinImageDimension(0)
+
+		_ = proc.ProcessMarkdown(context.Background(), 1, "![s]("+server.URL+"/small.png)")
+		if !detectCalled {
+			t.Error("expected detector to be called when minImageDimension is 0")
+		}
+		if stats := proc.LastStats(); stats.SkippedTooSmall != 0 || stats.SkippedNoChinese != 1 {
+			t.Errorf("unexpected stats: %+v", stats)
+		}
+	})
+}
+
+func TestProcessor_WithUploadTimeout(t *testing.T) {
+	validPNG := encodeTestPNG(t, 200, 150)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(validPNG)
+	}))
+	defer server.Close()
+
+	var uploadErr error
+	proc := NewProcessor(
+		&mockDetector{fn: func(_ context.Context, _ []byte, _ string) (gemini.Detection, error) {
+			return gemini.Detection{HasChinese: true, ChineseChars: 5}, nil
+		}},
+		&mockTranslator{fn: func(_ context.Context, _ []byte, _ string) ([]byte, string, error) {
+			return []byte("out"), "image/png", nil
+		}},
+		&mockVerifier{fn: func(_ context.Context, _ []byte, _ string, _ []byte, _ string) (gemini.Verification, error) {
+			return gemini.Verification{HasChineseText: false, PreservesContent: true}, nil
+		}},
+		&mockUploader{fn: func(ctx context.Context, _ string, _ []byte, _ string) (string, error) {
+			select {
+			case <-ctx.Done():
+				uploadErr = ctx.Err()
+				return "", ctx.Err()
+			case <-time.After(2 * time.Second):
+				return "https://storage.example.com/late", nil
+			}
+		}},
+	).WithHTTPClient(server.Client()).WithUploadTimeout(30 * time.Millisecond).WithUploadTimeout(0).WithUploadTimeout(-time.Second)
+
+	if proc.uploadTimeout != 30*time.Millisecond {
+		t.Fatalf("uploadTimeout = %v, want 30ms", proc.uploadTimeout)
+	}
+
+	md := "![a](" + server.URL + "/a.png)"
+	got := proc.ProcessMarkdown(context.Background(), 1, md)
+	if got != md {
+		t.Errorf("expected original markdown on upload timeout, got %q", got)
+	}
+	if !errors.Is(uploadErr, context.DeadlineExceeded) {
+		t.Errorf("expected DeadlineExceeded in uploader, got %v", uploadErr)
+	}
+	if stats := proc.LastStats(); stats.FailedUpload != 1 {
+		t.Errorf("expected FailedUpload=1, got %+v", stats)
 	}
 }

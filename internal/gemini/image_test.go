@@ -225,6 +225,34 @@ func TestPreprocessImage(t *testing.T) {
 	})
 }
 
+func TestFitDimensions(t *testing.T) {
+	tests := []struct {
+		name   string
+		w, h   int
+		maxDim int
+		wantW  int
+		wantH  int
+	}{
+		{name: "within limits unchanged", w: 800, h: 600, maxDim: 1000, wantW: 800, wantH: 600},
+		{name: "exact boundary unchanged", w: 1000, h: 1000, maxDim: 1000, wantW: 1000, wantH: 1000},
+		{name: "landscape scaled down", w: 4000, h: 2000, maxDim: 1000, wantW: 1000, wantH: 500},
+		{name: "portrait scaled down", w: 2000, h: 4000, maxDim: 1000, wantW: 500, wantH: 1000},
+		{name: "square scaled down", w: 2500, h: 2500, maxDim: 1000, wantW: 1000, wantH: 1000},
+		{name: "extreme landscape clamps height to 1", w: 10000, h: 1, maxDim: 100, wantW: 100, wantH: 1},
+		{name: "extreme portrait clamps width to 1", w: 1, h: 10000, maxDim: 100, wantW: 1, wantH: 100},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gotW, gotH := fitDimensions(tt.w, tt.h, tt.maxDim)
+			if gotW != tt.wantW || gotH != tt.wantH {
+				t.Errorf("fitDimensions(%d, %d, %d) = (%d, %d), want (%d, %d)",
+					tt.w, tt.h, tt.maxDim, gotW, gotH, tt.wantW, tt.wantH)
+			}
+		})
+	}
+}
+
 func TestImageSizeFallbackChain(t *testing.T) {
 	largePNG := makeTestPNG(t, 1600, 1200)
 	smallPNG := makeTestPNG(t, 800, 600)

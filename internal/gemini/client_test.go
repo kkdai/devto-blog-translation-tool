@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"google.golang.org/genai"
 )
@@ -57,6 +60,16 @@ func TestClientModels(t *testing.T) {
 	c.SetTextModel("")
 	if got := c.TextModel(); got != "custom-text-model" {
 		t.Errorf("TextModel() after empty SetTextModel = %q, want %q", got, "custom-text-model")
+	}
+
+	c.SetImageModel("custom-image-model")
+	if got := c.ImageModel(); got != "custom-image-model" {
+		t.Errorf("ImageModel() after SetImageModel = %q, want %q", got, "custom-image-model")
+	}
+
+	c.SetImageModel("")
+	if got := c.ImageModel(); got != "custom-image-model" {
+		t.Errorf("ImageModel() after empty SetImageModel = %q, want %q", got, "custom-image-model")
 	}
 }
 
@@ -480,4 +493,157 @@ func TestRetryOnceOnMaxTokens(t *testing.T) {
 			t.Errorf("expected 1 call, got %d", calls)
 		}
 	})
+}
+
+func TestParseRetryAfter(t *testing.T) {
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name   string
+		header string
+		want   time.Duration
+		wantOK bool
+	}{
+		{name: "empty", header: "", want: 0, wantOK: false},
+		{name: "whitespace only", header: "   \t ", want: 0, wantOK: false},
+		{name: "positive seconds", header: "5", want: 5 * time.Second, wantOK: true},
+		{name: "trimmed positive seconds", header: " 12 ", want: 12 * time.Second, wantOK: true},
+		{name: "zero seconds", header: "0", want: 0, wantOK: false},
+		{name: "negative seconds", header: "-3", want: 0, wantOK: false},
+		{
+			name:   "future HTTP-date",
+			header: now.Add(15 * time.Second).Format(http.TimeFormat),
+			want:   15 * time.Second,
+			wantOK: true,
+		},
+		{
+			name:   "equal HTTP-date",
+			header: now.Format(http.TimeFormat),
+			want:   0,
+			wantOK: false,
+		},
+		{
+			name:   "past HTTP-date",
+			header: now.Add(-10 * time.Second).Format(http.TimeFormat),
+			want:   0,
+			wantOK: false,
+		},
+		{name: "invalid value", header: "not-a-valid-header", want: 0, wantOK: false},
+		{name: "float seconds invalid", header: "1.5", want: 0, wantOK: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := parseRetryAfter(tt.header, now)
+			if ok != tt.wantOK || got != tt.want {
+				t.Errorf("parseRetryAfter(%q) = (%v, %v), want (%v, %v)", tt.header, got, ok, tt.want, tt.wantOK)
+			}
+		})
+	}
+}
+
+func TestBackoffDelay(t *testing.T) {
+	fixedNow := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+
+	t.Run("uses Retry-After seconds within cap", func(t *testing.T) {
+		c := &Client{retryBaseDelay: 2 * time.Second, now: func() time.Time { return fixedNow }}
+		if got := c.backoffDelay(1, "7"); got != 7*time.Second {
+			t.Errorf("backoffDelay = %v, want 7s", got)
+		}
+	})
+
+	t.Run("uses Retry-After HTTP-date within cap", func(t *testing.T) {
+		c := &Client{retryBaseDelay: 2 * time.Second, now: func() time.Time { return fixedNow }}
+		hdr := fixedNow.Add(10 * time.Second).Format(http.TimeFormat)
+		if got := c.backoffDelay(1, hdr); got != 10*time.Second {
+			t.Errorf("backoffDelay = %v, want 10s", got)
+		}
+	})
+
+	t.Run("caps Retry-After at defaultMaxRetryAfter", func(t *testing.T) {
+		c := &Client{retryBaseDelay: 2 * time.Second, now: func() time.Time { return fixedNow }}
+		if got := c.backoffDelay(1, "300"); got != defaultMaxRetryAfter {
+			t.Errorf("backoffDelay = %v, want %v", got, defaultMaxRetryAfter)
+		}
+	})
+
+	t.Run("zero base delay returns zero without Retry-After", func(t *testing.T) {
+		c := &Client{retryBaseDelay: 0, now: func() time.Time { return fixedNow }}
+		if got := c.backoffDelay(1, ""); got != 0 {
+			t.Errorf("backoffDelay = %v, want 0", got)
+		}
+	})
+
+	t.Run("exponential backoff with 0..25% jitter and fallback on invalid Retry-After", func(t *testing.T) {
+		c := &Client{retryBaseDelay: 100 * time.Millisecond, now: func() time.Time { return fixedNow }}
+		for attempt, wantMin := range map[int]time.Duration{
+			1: 100 * time.Millisecond,
+			2: 200 * time.Millisecond,
+			3: 400 * time.Millisecond,
+		} {
+			wantMax := wantMin + wantMin/4
+			got := c.backoffDelay(attempt, "invalid")
+			if got < wantMin || got >= wantMax {
+				t.Errorf("attempt %d: backoffDelay = %v, want in [%v, %v)", attempt, got, wantMin, wantMax)
+			}
+		}
+	})
+
+	t.Run("exponential backoff capped at defaultMaxRetryAfter plus jitter", func(t *testing.T) {
+		c := &Client{retryBaseDelay: 2 * time.Second, now: func() time.Time { return fixedNow }}
+		got := c.backoffDelay(10, "")
+		maxWithJitter := defaultMaxRetryAfter + defaultMaxRetryAfter/4
+		if got < defaultMaxRetryAfter || got >= maxWithJitter {
+			t.Errorf("backoffDelay(10) = %v, want in [%v, %v)", got, defaultMaxRetryAfter, maxWithJitter)
+		}
+	})
+}
+
+type fakeNetError struct {
+	msg     string
+	timeout bool
+}
+
+func (e fakeNetError) Error() string   { return e.msg }
+func (e fakeNetError) Timeout() bool   { return e.timeout }
+func (e fakeNetError) Temporary() bool { return true }
+
+func TestIsRetryableError(t *testing.T) {
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	tests := []struct {
+		name string
+		ctx  context.Context
+		err  error
+		want bool
+	}{
+		{name: "nil error", ctx: context.Background(), err: nil, want: false},
+		{name: "canceled context", ctx: canceledCtx, err: &retryableError{err: errors.New("transient")}, want: false},
+		{name: "nonDegradableError", ctx: context.Background(), err: &nonDegradableError{err: errors.New("safety")}, want: false},
+		{name: "wrapped nonDegradableError", ctx: context.Background(), err: fmt.Errorf("wrap: %w", &nonDegradableError{err: errors.New("safety")}), want: false},
+		{name: "retryableError", ctx: context.Background(), err: &retryableError{err: errors.New("retry me")}, want: true},
+		{name: "APIError 429", ctx: context.Background(), err: genai.APIError{Code: http.StatusTooManyRequests}, want: true},
+		{name: "APIError 500", ctx: context.Background(), err: genai.APIError{Code: http.StatusInternalServerError}, want: true},
+		{name: "APIError 502", ctx: context.Background(), err: genai.APIError{Code: http.StatusBadGateway}, want: true},
+		{name: "APIError 503", ctx: context.Background(), err: genai.APIError{Code: http.StatusServiceUnavailable}, want: true},
+		{name: "APIError 504", ctx: context.Background(), err: genai.APIError{Code: http.StatusGatewayTimeout}, want: true},
+		{name: "APIError 400", ctx: context.Background(), err: genai.APIError{Code: http.StatusBadRequest}, want: false},
+		{name: "APIError 401", ctx: context.Background(), err: genai.APIError{Code: http.StatusUnauthorized}, want: false},
+		{name: "APIError 403", ctx: context.Background(), err: genai.APIError{Code: http.StatusForbidden}, want: false},
+		{name: "APIError 404", ctx: context.Background(), err: genai.APIError{Code: http.StatusNotFound}, want: false},
+		{name: "DeadlineExceeded", ctx: context.Background(), err: fmt.Errorf("call failed: %w", context.DeadlineExceeded), want: true},
+		{name: "io.EOF", ctx: context.Background(), err: io.EOF, want: true},
+		{name: "io.ErrUnexpectedEOF", ctx: context.Background(), err: io.ErrUnexpectedEOF, want: true},
+		{name: "net.Error", ctx: context.Background(), err: fakeNetError{msg: "connection reset", timeout: true}, want: true},
+		{name: "generic non-retryable error", ctx: context.Background(), err: errors.New("bad input"), want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := isRetryableError(tt.ctx, tt.err); got != tt.want {
+				t.Errorf("isRetryableError(%v) = %v, want %v", tt.err, got, tt.want)
+			}
+		})
+	}
 }
