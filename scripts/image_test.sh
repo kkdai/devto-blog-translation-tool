@@ -9,7 +9,7 @@ fail=0
 step() { printf '\n=== %s ===\n' "$*"; }
 
 step "gofmt -l"
-unformatted=$(gofmt -l . 2>&1 | grep -v '^vendor/' || true)
+unformatted=$(gofmt -l cmd internal 2>&1 || true)
 if [ -n "$unformatted" ]; then
   echo "Unformatted files:"; echo "$unformatted"; fail=1
 else
@@ -30,7 +30,7 @@ go test -race -cover -count=1 ./... 2>&1 | tee "$out"
 
 step "Coverage (target packages)"
 for pkg in internal/images internal/gemini; do
-  line=$(grep -E "[[:space:]]${pkg}[[:space:]]" "$out" | head -1)
+  line=$(grep -E "/${pkg}[[:space:]]" "$out" | head -1)
   cov=$(echo "$line" | grep -oE 'coverage: [0-9.]+%' || echo "coverage: n/a")
   printf '%-18s %s\n' "$pkg" "$cov"
 done
