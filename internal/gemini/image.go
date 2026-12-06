@@ -7,21 +7,80 @@ import (
 	"errors"
 	"fmt"
 	"image"
-	_ "image/jpeg"
-	_ "image/png"
+	"image/jpeg"
+	"image/png"
 	"math"
 	"strings"
 
+	xdraw "golang.org/x/image/draw"
+	_ "golang.org/x/image/webp"
 	"google.golang.org/genai"
 )
 
 const (
-	detectChinesePrompt  = `Does this image contain any Chinese characters (Traditional or Simplified Chinese text)? Estimate the total number of Chinese characters visible in the image. Respond ONLY with a JSON object in the exact format {"has_chinese_text": true, "chinese_char_count": 12} or {"has_chinese_text": false, "chinese_char_count": 0}. Do not include any other text.`
-	translateImagePrompt = `Recreate this image exactly, keeping layout, style, colors, icons and non-text content identical, but translate all Chinese text into natural English. Keep code, URLs, and proper nouns as-is.`
-	verifyImagePrompt    = `The first image is the original image, and the second image is its English-translated version. Compare both images carefully and check two things:
+	detectChinesePrompt = `Does this image contain any Chinese characters (Traditional or Simplified Chinese text)? Estimate the total number of Chinese characters visible in the image. Respond ONLY with a JSON object in the exact format {"has_chinese_text": true, "chinese_char_count": 12} or {"has_chinese_text": false, "chinese_char_count": 0}. Do not include any other text.`
+
+	translateImagePrompt = `Recreate this image faithfully as an English version.
+Strict requirements:
+1. Preserve ALL visual elements, layout, panels, dialogs, charts, diagrams, icons, arrows, colors, and non-text content identically. Do NOT omit, crop, or simplify any section.
+2. Translate ALL Chinese text (Traditional or Simplified) — including small labels, legends, headers, footers, buttons, and annotations — into natural, concise English.
+3. Zero Chinese characters may remain anywhere in the output image.
+4. Keep code snippets, identifiers, file paths, URLs, numbers, and proper nouns/brand names as-is.
+5. Slightly adjust font size or line wrapping if needed so longer English text fits cleanly without overlapping or clipping.`
+
+	verifyImagePrompt = `The first image is the original image, and the second image is its English-translated version. Compare both images carefully and check two things:
 1. Does the second image still contain any Chinese characters (Traditional or Simplified Chinese text)?
-2. Does the second image preserve all major UI elements, panels, dialogs, chart/diagram sections, and information from the first image (with only the text language changed to English)? If any major element is missing, removed, cropped, or has noticeably different content, set preserves_content to false.
+2. Does the second image preserve all major UI elements, panels, dialogs, chart/diagram sections, and information from the first image (with only the text language changed to English)? Minor font sizing or spacing differences to accommodate English text are acceptable, but if any major element is missing, removed, cropped, or has noticeably different content, set preserves_content to false.
 Respond ONLY with a JSON object in the exact format {"has_chinese_text": false, "preserves_content": true, "reason": "short string"}. Do not include any other text.`
+
+	// defaultMaxImageDimension is the maximum pixel dimension (width or height) sent to Gemini inline.
+	defaultMaxImageDimension = 2048
+	// defaultMaxInlineImageBytes is the target maximum size per inline image (4 MB) so even
+	// two-image verification requests stay well below Gemini's 20 MB inline payload limit.
+	defaultMaxInlineImageBytes = 4 * 1024 * 1024
+	// defaultStructuredJSONMaxTokens provides headroom for thinking models (e.g. gemini-4-neon)
+	// when returning small structured JSON responses.
+	defaultStructuredJSONMaxTokens int32 = 4096
+	// smallImageDimensionThreshold is the max width/height under which requesting 2K/4K output is unnecessary.
+	smallImageDimensionThreshold = 1024
+	// maxDiagnosticSnippetLen limits raw model text included in error messages.
+	maxDiagnosticSnippetLen = 200
+)
+
+var (
+	detectChineseSchema = &genai.Schema{
+		Type: genai.TypeObject,
+		Properties: map[string]*genai.Schema{
+			"has_chinese_text": {
+				Type:        genai.TypeBoolean,
+				Description: "Whether the image contains any Chinese characters.",
+			},
+			"chinese_char_count": {
+				Type:        genai.TypeInteger,
+				Description: "Estimated total number of Chinese characters visible in the image.",
+			},
+		},
+		Required: []string{"has_chinese_text", "chinese_char_count"},
+	}
+
+	verifyImageSchema = &genai.Schema{
+		Type: genai.TypeObject,
+		Properties: map[string]*genai.Schema{
+			"has_chinese_text": {
+				Type:        genai.TypeBoolean,
+				Description: "Whether the translated image still contains any Chinese characters.",
+			},
+			"preserves_content": {
+				Type:        genai.TypeBoolean,
+				Description: "Whether all major visual elements and information from the original image are preserved.",
+			},
+			"reason": {
+				Type:        genai.TypeString,
+				Description: "Short explanation of the verification result or any issues found.",
+			},
+		},
+		Required: []string{"has_chinese_text", "preserves_content", "reason"},
+	}
 )
 
 // Detection holds the result of checking an image for Chinese text.
@@ -83,26 +142,168 @@ func closestAspectRatio(width, height int) string {
 	return bestLabel
 }
 
-func detectAspectRatio(imageData []byte) string {
+// DecodeImageDimensions decodes image dimensions (supporting PNG, JPEG, and WebP)
+// without decoding the full pixel data.
+func DecodeImageDimensions(imageData []byte) (width, height int, ok bool) {
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(imageData))
-	if err != nil {
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return 0, 0, false
+	}
+	return cfg.Width, cfg.Height, true
+}
+
+func detectAspectRatio(imageData []byte) string {
+	w, h, ok := DecodeImageDimensions(imageData)
+	if !ok {
 		return ""
 	}
-	return closestAspectRatio(cfg.Width, cfg.Height)
+	return closestAspectRatio(w, h)
+}
+
+// preprocessImage downscales and/or compresses an image when its dimensions exceed maxDimension
+// or its byte size exceeds maxBytes. If the image is already within limits or cannot be decoded
+// (e.g., synthetic test fixtures), the original bytes and MIME type are returned unchanged.
+func preprocessImage(imageData []byte, mimeType string, maxDimension int, maxBytes int) ([]byte, string, bool) {
+	w, h, ok := DecodeImageDimensions(imageData)
+	if !ok {
+		return imageData, mimeType, false
+	}
+
+	needsResize := maxDimension > 0 && (w > maxDimension || h > maxDimension)
+	needsCompress := maxBytes > 0 && len(imageData) > maxBytes
+	if !needsResize && !needsCompress {
+		return imageData, mimeType, false
+	}
+
+	src, _, err := image.Decode(bytes.NewReader(imageData))
+	if err != nil {
+		return imageData, mimeType, false
+	}
+
+	target := src
+	if needsResize {
+		newW, newH := fitDimensions(w, h, maxDimension)
+		dst := image.NewRGBA(image.Rect(0, 0, newW, newH))
+		xdraw.BiLinear.Scale(dst, dst.Bounds(), src, src.Bounds(), xdraw.Over, nil)
+		target = dst
+	}
+
+	// Prefer PNG for PNG sources if the resized PNG fits within maxBytes (keeps text crisp).
+	if strings.EqualFold(mimeType, "image/png") {
+		var pngBuf bytes.Buffer
+		enc := png.Encoder{CompressionLevel: png.BestCompression}
+		if err := enc.Encode(&pngBuf, target); err == nil {
+			if maxBytes <= 0 || pngBuf.Len() <= maxBytes {
+				return pngBuf.Bytes(), "image/png", true
+			}
+		}
+	}
+
+	// Encode as JPEG with descending quality until it fits maxBytes.
+	for _, q := range []int{88, 75, 60} {
+		var jpgBuf bytes.Buffer
+		if err := jpeg.Encode(&jpgBuf, target, &jpeg.Options{Quality: q}); err == nil {
+			if maxBytes <= 0 || jpgBuf.Len() <= maxBytes || q == 60 {
+				return jpgBuf.Bytes(), "image/jpeg", true
+			}
+		}
+	}
+
+	return imageData, mimeType, false
+}
+
+func fitDimensions(w, h, maxDim int) (int, int) {
+	if w <= maxDim && h <= maxDim {
+		return w, h
+	}
+	if w >= h {
+		newH := int(math.Round(float64(h) * float64(maxDim) / float64(w)))
+		if newH < 1 {
+			newH = 1
+		}
+		return maxDim, newH
+	}
+	newW := int(math.Round(float64(w) * float64(maxDim) / float64(h)))
+	if newW < 1 {
+		newW = 1
+	}
+	return newW, maxDim
+}
+
+func truncateSnippet(s string) string {
+	s = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, "\n", " "), "\r", " "))
+	if len(s) <= maxDiagnosticSnippetLen {
+		return s
+	}
+	return s[:maxDiagnosticSnippetLen] + "..."
+}
+
+func isBlockingFinishReason(reason genai.FinishReason) bool {
+	switch reason {
+	case genai.FinishReasonSafety,
+		genai.FinishReasonImageSafety,
+		genai.FinishReasonProhibitedContent,
+		genai.FinishReasonImageProhibitedContent,
+		genai.FinishReasonRecitation,
+		genai.FinishReasonBlocklist,
+		genai.FinishReasonSPII:
+		return true
+	default:
+		return false
+	}
+}
+
+func formatPromptFeedback(fb *genai.GenerateContentResponsePromptFeedback) string {
+	if fb == nil || fb.BlockReason == "" {
+		return ""
+	}
+	if fb.BlockReasonMessage != "" {
+		return fmt.Sprintf("blockReason=%s (%s)", fb.BlockReason, truncateSnippet(fb.BlockReasonMessage))
+	}
+	return fmt.Sprintf("blockReason=%s", fb.BlockReason)
+}
+
+func extractJSONTextFromResponse(resp *genai.GenerateContentResponse) (string, error) {
+	if resp == nil {
+		return "", &retryableError{err: errors.New("nil response returned by Gemini")}
+	}
+	if len(resp.Candidates) == 0 {
+		if fb := formatPromptFeedback(resp.PromptFeedback); fb != "" {
+			return "", &nonDegradableError{err: fmt.Errorf("prompt blocked by Gemini (%s)", fb)}
+		}
+		return "", &retryableError{err: errors.New("no candidate returned by Gemini")}
+	}
+	cand := resp.Candidates[0]
+	if cand == nil {
+		return "", &retryableError{err: errors.New("nil candidate returned by Gemini")}
+	}
+	if cand.FinishReason == genai.FinishReasonMaxTokens {
+		return "", &retryableError{err: errors.New("response truncated: hit MaxOutputTokens")}
+	}
+	if isBlockingFinishReason(cand.FinishReason) {
+		return "", &nonDegradableError{err: fmt.Errorf("response blocked by Gemini (finishReason=%s)", cand.FinishReason)}
+	}
+
+	raw := strings.TrimSpace(extractTextParts(resp))
+	if raw == "" {
+		return "", &retryableError{err: fmt.Errorf("empty text response from Gemini (finishReason=%s)", cand.FinishReason)}
+	}
+	return raw, nil
 }
 
 // DetectChineseText uses the Gemini vision model to determine whether an image contains Chinese text
 // and estimate how many Chinese characters appear in it.
-// If the model response cannot be parsed as JSON, it returns Detection{HasChinese: false} without an error.
 func (c *Client) DetectChineseText(ctx context.Context, imageData []byte, mimeType string) (Detection, error) {
 	client, err := c.sdkClient()
 	if err != nil {
 		return Detection{}, err
 	}
 
+	prepData, prepMIME, _ := preprocessImage(imageData, mimeType, defaultMaxImageDimension, defaultMaxInlineImageBytes)
+
 	contents := []*genai.Content{
 		genai.NewContentFromParts([]*genai.Part{
-			genai.NewPartFromBytes(imageData, mimeType),
+			genai.NewPartFromBytes(prepData, prepMIME),
 			genai.NewPartFromText(detectChinesePrompt),
 		}, genai.RoleUser),
 	}
@@ -110,20 +311,35 @@ func (c *Client) DetectChineseText(ctx context.Context, imageData []byte, mimeTy
 	var temp float32 = 0
 	config := &genai.GenerateContentConfig{
 		Temperature:      &temp,
+		MaxOutputTokens:  defaultStructuredJSONMaxTokens,
 		ResponseMIMEType: "application/json",
+		ResponseSchema:   detectChineseSchema,
 	}
 
-	resp, err := client.Models.GenerateContent(ctx, c.model, contents, config)
+	var detection Detection
+	err = c.callWithRetry(ctx, "detect Chinese text", c.detectTimeout, func(callCtx context.Context) error {
+		resp, callErr := client.Models.GenerateContent(callCtx, c.model, contents, config)
+		if callErr != nil {
+			return fmt.Errorf("failed to detect Chinese text: %w", callErr)
+		}
+		raw, respErr := extractJSONTextFromResponse(resp)
+		if respErr != nil {
+			return fmt.Errorf("failed to detect Chinese text: %w", respErr)
+		}
+		parsed, parseErr := parseChineseDetectionJSON(raw)
+		if parseErr != nil {
+			return &retryableError{err: fmt.Errorf("failed to parse Chinese detection JSON: %w", parseErr)}
+		}
+		detection = parsed
+		return nil
+	})
 	if err != nil {
-		return Detection{}, fmt.Errorf("failed to detect Chinese text: %w", err)
+		return Detection{}, err
 	}
-
-	return parseChineseDetectionJSON(extractTextParts(resp)), nil
+	return detection, nil
 }
 
-// parseChineseDetectionJSON extracts detection fields from a JSON string.
-// Returns Detection{HasChinese: false} if parsing fails.
-func parseChineseDetectionJSON(raw string) Detection {
+func cleanJSONFence(raw string) string {
 	cleaned := strings.TrimSpace(raw)
 	if strings.HasPrefix(cleaned, "```") {
 		cleaned = strings.TrimPrefix(cleaned, "```json")
@@ -132,10 +348,20 @@ func parseChineseDetectionJSON(raw string) Detection {
 		cleaned = strings.TrimSuffix(cleaned, "```")
 		cleaned = strings.TrimSpace(cleaned)
 	}
+	return cleaned
+}
+
+// parseChineseDetectionJSON extracts detection fields from a JSON string.
+// Returns an error if the response is empty or cannot be parsed as JSON.
+func parseChineseDetectionJSON(raw string) (Detection, error) {
+	cleaned := cleanJSONFence(raw)
+	if cleaned == "" {
+		return Detection{}, errors.New("empty detection JSON response")
+	}
 
 	var result chineseDetectionResult
 	if err := json.Unmarshal([]byte(cleaned), &result); err != nil {
-		return Detection{}
+		return Detection{}, fmt.Errorf("invalid detection JSON (%w): %q", err, truncateSnippet(cleaned))
 	}
 	if result.ChineseCharCount < 0 {
 		result.ChineseCharCount = 0
@@ -143,24 +369,25 @@ func parseChineseDetectionJSON(raw string) Detection {
 	return Detection{
 		HasChinese:   result.HasChineseText,
 		ChineseChars: result.ChineseCharCount,
-	}
+	}, nil
 }
 
 // VerifyTranslatedImage compares the original image and the generated English image
 // using the configured Gemini text model to verify no Chinese text remains and all
 // major visual elements and information are preserved.
-// If the model response cannot be parsed as JSON, it conservatively returns
-// Verification{PreservesContent: false}.
 func (c *Client) VerifyTranslatedImage(ctx context.Context, original []byte, originalMIME string, generated []byte, generatedMIME string) (Verification, error) {
 	client, err := c.sdkClient()
 	if err != nil {
 		return Verification{}, err
 	}
 
+	origData, origMIME, _ := preprocessImage(original, originalMIME, defaultMaxImageDimension, defaultMaxInlineImageBytes)
+	genData, genMIME, _ := preprocessImage(generated, generatedMIME, defaultMaxImageDimension, defaultMaxInlineImageBytes)
+
 	contents := []*genai.Content{
 		genai.NewContentFromParts([]*genai.Part{
-			genai.NewPartFromBytes(original, originalMIME),
-			genai.NewPartFromBytes(generated, generatedMIME),
+			genai.NewPartFromBytes(origData, origMIME),
+			genai.NewPartFromBytes(genData, genMIME),
 			genai.NewPartFromText(verifyImagePrompt),
 		}, genai.RoleUser),
 	}
@@ -168,76 +395,111 @@ func (c *Client) VerifyTranslatedImage(ctx context.Context, original []byte, ori
 	var temp float32 = 0
 	config := &genai.GenerateContentConfig{
 		Temperature:      &temp,
+		MaxOutputTokens:  defaultStructuredJSONMaxTokens,
 		ResponseMIMEType: "application/json",
+		ResponseSchema:   verifyImageSchema,
 	}
 
-	resp, err := client.Models.GenerateContent(ctx, c.model, contents, config)
+	var verification Verification
+	err = c.callWithRetry(ctx, "verify translated image", c.verifyTimeout, func(callCtx context.Context) error {
+		resp, callErr := client.Models.GenerateContent(callCtx, c.model, contents, config)
+		if callErr != nil {
+			return fmt.Errorf("failed to verify translated image: %w", callErr)
+		}
+		raw, respErr := extractJSONTextFromResponse(resp)
+		if respErr != nil {
+			return fmt.Errorf("failed to verify translated image: %w", respErr)
+		}
+		parsed, parseErr := parseVerificationJSON(raw)
+		if parseErr != nil {
+			return &retryableError{err: fmt.Errorf("failed to parse verification JSON: %w", parseErr)}
+		}
+		verification = parsed
+		return nil
+	})
 	if err != nil {
-		return Verification{}, fmt.Errorf("failed to verify translated image: %w", err)
+		return Verification{}, err
 	}
-
-	return parseVerificationJSON(extractTextParts(resp)), nil
+	return verification, nil
 }
 
 // parseVerificationJSON extracts verification fields from a JSON string.
-// Conservatively returns PreservesContent: false if parsing fails.
-func parseVerificationJSON(raw string) Verification {
-	cleaned := strings.TrimSpace(raw)
-	if strings.HasPrefix(cleaned, "```") {
-		cleaned = strings.TrimPrefix(cleaned, "```json")
-		cleaned = strings.TrimPrefix(cleaned, "```JSON")
-		cleaned = strings.TrimPrefix(cleaned, "```")
-		cleaned = strings.TrimSuffix(cleaned, "```")
-		cleaned = strings.TrimSpace(cleaned)
+// Returns an error if the response is empty or cannot be parsed as JSON.
+func parseVerificationJSON(raw string) (Verification, error) {
+	cleaned := cleanJSONFence(raw)
+	if cleaned == "" {
+		return Verification{}, errors.New("empty verification JSON response")
 	}
 
 	var result verificationResult
 	if err := json.Unmarshal([]byte(cleaned), &result); err != nil {
-		return Verification{
-			HasChineseText:   false,
-			PreservesContent: false,
-			Reason:           "invalid verification JSON",
-		}
+		return Verification{}, fmt.Errorf("invalid verification JSON (%w): %q", err, truncateSnippet(cleaned))
 	}
 	return Verification{
 		HasChineseText:   result.HasChineseText,
 		PreservesContent: result.PreservesContent,
 		Reason:           strings.TrimSpace(result.Reason),
+	}, nil
+}
+
+func buildTranslateImagePrompt(feedback string) string {
+	feedback = strings.TrimSpace(feedback)
+	if feedback == "" {
+		return translateImagePrompt
+	}
+	return fmt.Sprintf("%s\n\nIMPORTANT CORRECTION FROM PREVIOUS ATTEMPT: The previous generated image had the following issue: %s. Fix this issue completely while keeping all other elements intact.", translateImagePrompt, feedback)
+}
+
+// imageSizeFallbackChain returns the ordered list of ImageSize values to try,
+// degrading from higher resolutions to lower resolutions and finally omitting ImageSize ("").
+func imageSizeFallbackChain(configured string, imageData []byte) []string {
+	start := strings.ToUpper(strings.TrimSpace(configured))
+	if start == "" {
+		start = DefaultImageSize
+	}
+
+	// Avoid upscaling small images unnecessarily.
+	if w, h, ok := DecodeImageDimensions(imageData); ok {
+		if w <= smallImageDimensionThreshold && h <= smallImageDimensionThreshold && (start == "2K" || start == "4K") {
+			start = "1K"
+		}
+	}
+
+	switch start {
+	case "4K":
+		return []string{"4K", "2K", "1K", ""}
+	case "2K":
+		return []string{"2K", "1K", ""}
+	case "1K":
+		return []string{"1K", ""}
+	default:
+		return []string{start, ""}
 	}
 }
 
-// TranslateImage uses the configured Gemini image model to recreate an image with Chinese text translated to English.
-func (c *Client) TranslateImage(ctx context.Context, imageData []byte, mimeType string) ([]byte, string, error) {
-	client, err := c.sdkClient()
-	if err != nil {
-		return nil, "", err
+func extractImageFromResponse(resp *genai.GenerateContentResponse) ([]byte, string, error) {
+	if resp == nil {
+		return nil, "", &retryableError{err: errors.New("nil response returned by Gemini")}
+	}
+	if len(resp.Candidates) == 0 {
+		if fb := formatPromptFeedback(resp.PromptFeedback); fb != "" {
+			return nil, "", &nonDegradableError{err: fmt.Errorf("image generation blocked by Gemini (%s)", fb)}
+		}
+		return nil, "", &retryableError{err: errors.New("no image candidate returned by Gemini")}
+	}
+	cand := resp.Candidates[0]
+	if cand == nil {
+		return nil, "", &retryableError{err: errors.New("nil image candidate returned by Gemini")}
 	}
 
-	contents := []*genai.Content{
-		genai.NewContentFromParts([]*genai.Part{
-			genai.NewPartFromBytes(imageData, mimeType),
-			genai.NewPartFromText(translateImagePrompt),
-		}, genai.RoleUser),
+	if cand.Content == nil {
+		if isBlockingFinishReason(cand.FinishReason) {
+			return nil, "", &nonDegradableError{err: fmt.Errorf("image generation blocked by Gemini (finishReason=%s)", cand.FinishReason)}
+		}
+		return nil, "", &retryableError{err: fmt.Errorf("no image candidate content returned by Gemini (finishReason=%s)", cand.FinishReason)}
 	}
 
-	config := &genai.GenerateContentConfig{
-		ResponseModalities: []string{"IMAGE", "TEXT"},
-		ImageConfig: &genai.ImageConfig{
-			ImageSize:   c.ImageSize(),
-			AspectRatio: detectAspectRatio(imageData),
-		},
-	}
-
-	resp, err := client.Models.GenerateContent(ctx, c.imageModel, contents, config)
-	if err != nil {
-		return nil, "", fmt.Errorf("failed to generate translated image: %w", err)
-	}
-
-	if len(resp.Candidates) == 0 || resp.Candidates[0].Content == nil {
-		return nil, "", errors.New("no image candidate returned by Gemini")
-	}
-
-	for _, part := range resp.Candidates[0].Content.Parts {
+	for _, part := range cand.Content.Parts {
 		if part == nil || part.Thought {
 			continue
 		}
@@ -250,5 +512,96 @@ func (c *Client) TranslateImage(ctx context.Context, imageData []byte, mimeType 
 		}
 	}
 
-	return nil, "", errors.New("no inline image data found in Gemini response")
+	textSnippet := truncateSnippet(extractTextParts(resp))
+	detail := fmt.Sprintf("finishReason=%s", cand.FinishReason)
+	if textSnippet != "" {
+		detail = fmt.Sprintf("%s, text=%q", detail, textSnippet)
+	}
+
+	if isBlockingFinishReason(cand.FinishReason) {
+		return nil, "", &nonDegradableError{err: fmt.Errorf("image generation blocked by Gemini (%s)", detail)}
+	}
+	return nil, "", &retryableError{err: fmt.Errorf("no inline image data found in Gemini response (%s)", detail)}
+}
+
+// TranslateImage uses the configured Gemini image model to recreate an image with Chinese text translated to English.
+func (c *Client) TranslateImage(ctx context.Context, imageData []byte, mimeType string) ([]byte, string, error) {
+	return c.TranslateImageWithFeedback(ctx, imageData, mimeType, "")
+}
+
+// TranslateImageWithFeedback recreates an image with Chinese text translated to English,
+// optionally incorporating feedback from a previous failed verification attempt.
+func (c *Client) TranslateImageWithFeedback(ctx context.Context, imageData []byte, mimeType string, feedback string) ([]byte, string, error) {
+	client, err := c.sdkClient()
+	if err != nil {
+		return nil, "", err
+	}
+
+	prepData, prepMIME, _ := preprocessImage(imageData, mimeType, defaultMaxImageDimension, defaultMaxInlineImageBytes)
+	aspectRatio := detectAspectRatio(prepData)
+	prompt := buildTranslateImagePrompt(feedback)
+
+	contents := []*genai.Content{
+		genai.NewContentFromParts([]*genai.Part{
+			genai.NewPartFromBytes(prepData, prepMIME),
+			genai.NewPartFromText(prompt),
+		}, genai.RoleUser),
+	}
+
+	sizes := imageSizeFallbackChain(c.ImageSize(), prepData)
+	var lastErr error
+
+	for idx, imgSize := range sizes {
+		var imgConfig *genai.ImageConfig
+		if imgSize != "" || aspectRatio != "" {
+			imgConfig = &genai.ImageConfig{
+				ImageSize:   imgSize,
+				AspectRatio: aspectRatio,
+			}
+		}
+		config := &genai.GenerateContentConfig{
+			ResponseModalities: []string{"IMAGE", "TEXT"},
+			ImageConfig:        imgConfig,
+		}
+
+		var outData []byte
+		var outMIME string
+		opName := "generate image"
+		if imgSize != "" {
+			opName = fmt.Sprintf("generate image (%s)", imgSize)
+		}
+
+		callErr := c.callWithRetry(ctx, opName, c.generateTimeout, func(callCtx context.Context) error {
+			resp, genErr := client.Models.GenerateContent(callCtx, c.imageModel, contents, config)
+			if genErr != nil {
+				return fmt.Errorf("failed to generate translated image: %w", genErr)
+			}
+			data, mimeOut, extractErr := extractImageFromResponse(resp)
+			if extractErr != nil {
+				return extractErr
+			}
+			outData = data
+			outMIME = mimeOut
+			return nil
+		})
+		if callErr == nil {
+			return outData, outMIME, nil
+		}
+		lastErr = callErr
+
+		if isNonDegradableError(ctx, callErr) || idx+1 >= len(sizes) {
+			break
+		}
+		nextSize := sizes[idx+1]
+		if nextSize == "" {
+			nextSize = "default"
+		}
+		curSize := imgSize
+		if curSize == "" {
+			curSize = "default"
+		}
+		fmt.Printf("\n    ⚠️  image generation at %s failed (%v), degrading to %s... ", curSize, callErr, nextSize)
+	}
+
+	return nil, "", lastErr
 }

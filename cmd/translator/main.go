@@ -84,15 +84,19 @@ func main() {
 		imgProcessor := images.NewProcessor(geminiClient, geminiClient, geminiClient, uploader)
 		if imageMaxChineseCharsRaw != "" {
 			maxChars, err := strconv.Atoi(imageMaxChineseCharsRaw)
-			if err != nil || maxChars <= 0 {
+			if err != nil || maxChars < 0 {
 				fmt.Printf("⚠️  Invalid IMAGE_MAX_CHINESE_CHARS %q, using default %d\n", imageMaxChineseCharsRaw, imgProcessor.MaxChineseChars())
 			} else {
 				imgProcessor.WithMaxChineseChars(maxChars)
 			}
 		}
 		service.SetImageProcessor(imgProcessor)
-		fmt.Printf("✅ Image translation enabled (GCS bucket: %s, model: %s, size: %s, max Chinese chars: %d)\n",
-			gcsBucket, geminiClient.ImageModel(), geminiClient.ImageSize(), imgProcessor.MaxChineseChars())
+		maxCharsLabel := fmt.Sprintf("%d", imgProcessor.MaxChineseChars())
+		if imgProcessor.MaxChineseChars() == 0 {
+			maxCharsLabel = "unlimited"
+		}
+		fmt.Printf("✅ Image translation enabled (GCS bucket: %s, model: %s, size: %s, max Chinese chars: %s)\n",
+			gcsBucket, geminiClient.ImageModel(), geminiClient.ImageSize(), maxCharsLabel)
 	} else {
 		fmt.Println("ℹ️  GCS_BUCKET not set; Chinese image translation is disabled")
 	}

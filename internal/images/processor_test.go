@@ -1,8 +1,11 @@
 package images
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"image"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -25,6 +28,28 @@ type mockTranslator struct {
 
 func (m *mockTranslator) TranslateImage(ctx context.Context, imageData []byte, mimeType string) ([]byte, string, error) {
 	return m.fn(ctx, imageData, mimeType)
+}
+
+type mockFeedbackTranslator struct {
+	fn         func(ctx context.Context, imageData []byte, mimeType string) ([]byte, string, error)
+	feedbackFn func(ctx context.Context, imageData []byte, mimeType string, feedback string) ([]byte, string, error)
+}
+
+func (m *mockFeedbackTranslator) TranslateImage(ctx context.Context, imageData []byte, mimeType string) ([]byte, string, error) {
+	return m.fn(ctx, imageData, mimeType)
+}
+
+func (m *mockFeedbackTranslator) TranslateImageWithFeedback(ctx context.Context, imageData []byte, mimeType string, feedback string) ([]byte, string, error) {
+	return m.feedbackFn(ctx, imageData, mimeType, feedback)
+}
+
+func encodeTestPNG(t *testing.T, w, h int) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, w, h))); err != nil {
+		t.Fatalf("failed to encode png: %v", err)
+	}
+	return buf.Bytes()
 }
 
 type mockVerifier struct {
@@ -153,14 +178,17 @@ func TestProcessor_ProcessMarkdown(t *testing.T) {
 		if detectCalls != 1 {
 			t.Errorf("expected 1 detect call, got %d", detectCalls)
 		}
-		if translateCalls != 1 {
-			t.Errorf("expected 1 translate call, got %d", translateCalls)
+		if translateCalls != 2 {
+			t.Errorf("expected 2 translate calls (initial + 1 feedback retry), got %d", translateCalls)
 		}
-		if verifyCalls != 1 {
-			t.Errorf("expected 1 verify call, got %d", verifyCalls)
+		if verifyCalls != 2 {
+			t.Errorf("expected 2 verify calls (initial + 1 retry), got %d", verifyCalls)
 		}
 		if uploadCalled {
 			t.Error("expected Upload not to be called when verification detects Chinese text")
+		}
+		if stats := proc.LastStats(); stats.FailedVerify != 1 {
+			t.Errorf("expected FailedVerify=1, got %+v", stats)
 		}
 	})
 
@@ -191,8 +219,8 @@ func TestProcessor_ProcessMarkdown(t *testing.T) {
 		if got != md {
 			t.Errorf("expected original markdown preserved when content is lost, got %q", got)
 		}
-		if verifyCalls != 1 {
-			t.Errorf("expected 1 verify call, got %d", verifyCalls)
+		if verifyCalls != 2 {
+			t.Errorf("expected 2 verify calls (initial + 1 retry), got %d", verifyCalls)
 		}
 		if uploadCalled {
 			t.Error("expected Upload not to be called when generated image loses content")
@@ -369,5 +397,195 @@ func TestBuildObjectName(t *testing.T) {
 	trimmed = strings.TrimSuffix(trimmed, "-en.jpg")
 	if len(trimmed) != 16 {
 		t.Errorf("expected 16-char hash, got %q (len %d)", trimmed, len(trimmed))
+	}
+}
+
+func TestProcessor_DownloadResilienceAndSkipping(t *testing.T) {
+	validPNG := encodeTestPNG(t, 200, 150)
+	tinyPNG := encodeTestPNG(t, 40, 40)
+	svgBody := []byte(`<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"></svg>`)
+
+	var sawUserAgent, sawAccept string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawUserAgent = r.Header.Get("User-Agent")
+		sawAccept = r.Header.Get("Accept")
+		switch r.URL.Path {
+		case "/octet.png":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write(validPNG)
+		case "/no-ct":
+			// Deliberately set empty Content-Type; hijack or set empty slice so net/http won't sniff.
+			w.Header()["Content-Type"] = nil
+			_, _ = w.Write(validPNG)
+		case "/diagram.svg":
+			w.Header().Set("Content-Type", "image/svg+xml")
+			_, _ = w.Write(svgBody)
+		case "/sniff.svg":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write(svgBody)
+		case "/tiny.png":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(tinyPNG)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	t.Run("fallback MIME detection from magic bytes and request headers", func(t *testing.T) {
+		var detectedMIMEs []string
+		proc := NewProcessor(
+			&mockDetector{fn: func(_ context.Context, _ []byte, mimeType string) (gemini.Detection, error) {
+				detectedMIMEs = append(detectedMIMEs, mimeType)
+				return gemini.Detection{HasChinese: false, ChineseChars: 0}, nil
+			}},
+			&mockTranslator{fn: func(_ context.Context, _ []byte, _ string) ([]byte, string, error) {
+				return nil, "", nil
+			}},
+			&mockVerifier{fn: func(_ context.Context, _ []byte, _ string, _ []byte, _ string) (gemini.Verification, error) {
+				return gemini.Verification{}, nil
+			}},
+			&mockUploader{fn: func(_ context.Context, _ string, _ []byte, _ string) (string, error) {
+				return "", nil
+			}},
+		).WithHTTPClient(server.Client())
+
+		md := "![a](" + server.URL + "/octet.png) ![b](" + server.URL + "/no-ct)"
+		_ = proc.ProcessMarkdown(context.Background(), 1, md)
+
+		if len(detectedMIMEs) != 2 || detectedMIMEs[0] != "image/png" || detectedMIMEs[1] != "image/png" {
+			t.Errorf("expected both images detected as image/png via magic bytes, got %v", detectedMIMEs)
+		}
+		if sawUserAgent == "" || !strings.Contains(sawUserAgent, "devto-blog-translation-tool") {
+			t.Errorf("expected custom User-Agent header, got %q", sawUserAgent)
+		}
+		if !strings.Contains(sawAccept, "image/") {
+			t.Errorf("expected Accept header with image/*, got %q", sawAccept)
+		}
+	})
+
+	t.Run("gracefully skips SVG and tiny images and records stats", func(t *testing.T) {
+		detectCalled := false
+		proc := NewProcessor(
+			&mockDetector{fn: func(_ context.Context, _ []byte, _ string) (gemini.Detection, error) {
+				detectCalled = true
+				return gemini.Detection{HasChinese: true, ChineseChars: 10}, nil
+			}},
+			&mockTranslator{fn: func(_ context.Context, _ []byte, _ string) ([]byte, string, error) {
+				return nil, "", nil
+			}},
+			&mockVerifier{fn: func(_ context.Context, _ []byte, _ string, _ []byte, _ string) (gemini.Verification, error) {
+				return gemini.Verification{}, nil
+			}},
+			&mockUploader{fn: func(_ context.Context, _ string, _ []byte, _ string) (string, error) {
+				return "", nil
+			}},
+		).WithHTTPClient(server.Client())
+
+		md := "![s1](" + server.URL + "/diagram.svg) ![s2](" + server.URL + "/sniff.svg) ![tiny](" + server.URL + "/tiny.png)"
+		got := proc.ProcessMarkdown(context.Background(), 1, md)
+
+		if got != md {
+			t.Errorf("expected markdown unchanged, got %q", got)
+		}
+		if detectCalled {
+			t.Error("expected detector not to be called for SVG or tiny images")
+		}
+		stats := proc.LastStats()
+		if stats.Total != 3 || stats.SkippedSVG != 2 || stats.SkippedTooSmall != 1 || stats.FailedTotal() != 0 {
+			t.Errorf("unexpected stats: %+v", stats)
+		}
+	})
+
+	t.Run("WithMaxChineseChars(0) disables character count limit", func(t *testing.T) {
+		translated := false
+		proc := NewProcessor(
+			&mockDetector{fn: func(_ context.Context, _ []byte, _ string) (gemini.Detection, error) {
+				return gemini.Detection{HasChinese: true, ChineseChars: 999}, nil
+			}},
+			&mockTranslator{fn: func(_ context.Context, _ []byte, _ string) ([]byte, string, error) {
+				translated = true
+				return []byte("ok-img"), "image/png", nil
+			}},
+			&mockVerifier{fn: func(_ context.Context, _ []byte, _ string, _ []byte, _ string) (gemini.Verification, error) {
+				return gemini.Verification{HasChineseText: false, PreservesContent: true}, nil
+			}},
+			&mockUploader{fn: func(_ context.Context, objectName string, _ []byte, _ string) (string, error) {
+				return "https://storage.googleapis.com/b/" + objectName, nil
+			}},
+		).WithHTTPClient(server.Client()).WithMaxChineseChars(0)
+
+		if proc.MaxChineseChars() != 0 {
+			t.Fatalf("expected MaxChineseChars()==0, got %d", proc.MaxChineseChars())
+		}
+
+		md := "![dense](" + server.URL + "/octet.png)"
+		got := proc.ProcessMarkdown(context.Background(), 7, md)
+		if !translated || got == md {
+			t.Errorf("expected image to be translated when limit is disabled; translated=%v got=%q", translated, got)
+		}
+	})
+}
+
+func TestProcessor_VerificationFeedbackRetrySucceeds(t *testing.T) {
+	validPNG := encodeTestPNG(t, 200, 150)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(validPNG)
+	}))
+	defer server.Close()
+
+	var receivedFeedback string
+	verifyAttempt := 0
+	uploadCalled := false
+
+	proc := NewProcessor(
+		&mockDetector{fn: func(_ context.Context, _ []byte, _ string) (gemini.Detection, error) {
+			return gemini.Detection{HasChinese: true, ChineseChars: 25}, nil
+		}},
+		&mockFeedbackTranslator{
+			fn: func(_ context.Context, _ []byte, _ string) ([]byte, string, error) {
+				return []byte("attempt-1"), "image/png", nil
+			},
+			feedbackFn: func(_ context.Context, _ []byte, _ string, feedback string) ([]byte, string, error) {
+				receivedFeedback = feedback
+				return []byte("attempt-2"), "image/png", nil
+			},
+		},
+		&mockVerifier{fn: func(_ context.Context, _ []byte, _ string, gen []byte, _ string) (gemini.Verification, error) {
+			verifyAttempt++
+			if verifyAttempt == 1 {
+				return gemini.Verification{
+					HasChineseText:   true,
+					PreservesContent: true,
+					Reason:           "footer label still in Chinese",
+				}, nil
+			}
+			if string(gen) != "attempt-2" {
+				t.Errorf("expected second verification to inspect attempt-2 bytes, got %q", string(gen))
+			}
+			return gemini.Verification{HasChineseText: false, PreservesContent: true, Reason: "clean"}, nil
+		}},
+		&mockUploader{fn: func(_ context.Context, objectName string, data []byte, _ string) (string, error) {
+			uploadCalled = true
+			if string(data) != "attempt-2" {
+				t.Errorf("expected attempt-2 uploaded, got %q", string(data))
+			}
+			return "https://storage.googleapis.com/b/" + objectName, nil
+		}},
+	).WithHTTPClient(server.Client())
+
+	md := "![ui](" + server.URL + "/ui.png)"
+	got := proc.ProcessMarkdown(context.Background(), 55, md)
+
+	if !uploadCalled || got == md {
+		t.Fatalf("expected retry to succeed and replace URL; uploadCalled=%v got=%q", uploadCalled, got)
+	}
+	if !strings.Contains(receivedFeedback, "footer label still in Chinese") {
+		t.Errorf("expected feedback to contain verification reason, got %q", receivedFeedback)
+	}
+	stats := proc.LastStats()
+	if stats.Replaced != 1 || stats.FailedTotal() != 0 {
+		t.Errorf("unexpected stats: %+v", stats)
 	}
 }

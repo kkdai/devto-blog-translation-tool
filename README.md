@@ -61,7 +61,7 @@ Variables can be placed in a `.env` file in the project root or exported directl
 | `GCS_BUCKET` | No | *(disabled)* | GCS bucket name for translated images; when unset, image translation is disabled |
 | `GEMINI_IMAGE_MODEL` | No | `gemini-3-pro-image` | Gemini model used to generate English versions of images |
 | `GEMINI_IMAGE_SIZE` | No | `2K` | Output resolution for translated images (`1K`, `2K`, or `4K`) |
-| `IMAGE_MAX_CHINESE_CHARS` | No | `60` | Skip redrawing images whose estimated Chinese character count exceeds this threshold |
+| `IMAGE_MAX_CHINESE_CHARS` | No | `120` | Skip redrawing images whose estimated Chinese character count exceeds this threshold (`0` disables the limit) |
 
 ## Getting API Keys
 
@@ -98,7 +98,7 @@ If `GCS_BUCKET` is not set, image translation is disabled and the tool runs as u
    GEMINI_TEXT_MODEL=gemini-4-neon
    GEMINI_IMAGE_MODEL=gemini-3-pro-image
    GEMINI_IMAGE_SIZE=2K
-   IMAGE_MAX_CHINESE_CHARS=60
+   IMAGE_MAX_CHINESE_CHARS=120
    ```
 
 See [Image Translation](#image-translation) below for the full processing pipeline and tuning tips.
@@ -271,13 +271,13 @@ Extract URLs ─▶ Download ─▶ Detect Chinese ─▶ Generate English ─�
 ```
 
 1. **Extract image URLs**: Scans markdown `![alt](url)` and HTML `<img src="url">` tags, skipping fenced code blocks, inline code spans, non-`http(s)` URLs, and duplicate URLs.
-2. **Download image**: Downloads with a **30-second timeout** and a **20 MB** size limit. Supports `image/png`, `image/jpeg`, and `image/webp`; `image/gif` images are skipped.
-3. **Detect Chinese text**: Sends the image to the configured text model (`GEMINI_TEXT_MODEL`) to check for Chinese characters and estimate the character count:
+2. **Download image**: Downloads with a **30-second timeout**, a **20 MB** size limit, and standard `User-Agent`/`Accept` headers. Supports `image/png`, `image/jpeg`, and `image/webp` (with magic-byte / extension fallback when servers return generic `Content-Type`); `image/gif`, `image/svg+xml`, and tiny images (`< 80px` wide or tall) are gracefully skipped.
+3. **Preprocess & detect Chinese text**: Automatically downscales/compresses oversized images (longest edge > `2048px` or > `4 MB`) before sending inline bytes to Gemini, then asks `GEMINI_TEXT_MODEL` (with structured JSON schema and retries) to check for Chinese characters and estimate the character count:
    - No Chinese text → skipped, keeps original.
-   - Estimated Chinese characters exceed `IMAGE_MAX_CHINESE_CHARS` (default `60`) → skipped, keeps original. Redrawing text-dense infographics or diagrams often produces garbled characters.
-4. **Generate English version**: Sends the image to `GEMINI_IMAGE_MODEL` (default `gemini-3-pro-image`) at the configured `GEMINI_IMAGE_SIZE` (`1K`, `2K`, or `4K`), automatically selecting the supported aspect ratio closest to the original image (`1:1`, `2:3`, `3:2`, `3:4`, `4:3`, `9:16`, `16:9`, or `21:9`).
-5. **Verify against original**: Sends both the original and generated images to `GEMINI_TEXT_MODEL` to verify that no Chinese text remains and all major UI elements, panels, diagrams, and information are preserved. If Chinese text remains, content is lost, or verification fails → keeps original.
-6. **Upload & replace**: Uploads the verified image to GCS at `devto-images/<articleID>/<first-16-hex-of-sha256>-en.<ext>`, replaces all occurrences of the original URL in the markdown with the public GCS URL (`https://storage.googleapis.com/<bucket>/...`), and then proceeds to translate the article body.
+   - Estimated Chinese characters exceed `IMAGE_MAX_CHINESE_CHARS` (default `120`; set `0` to disable the limit) → skipped, keeps original.
+4. **Generate English version**: Sends the image to `GEMINI_IMAGE_MODEL` (default `gemini-3-pro-image`) with per-call timeouts, exponential backoff on 429/5xx, WebP/PNG/JPEG aspect ratio detection (`1:1`, `2:3`, `3:2`, `3:4`, `4:3`, `9:16`, `16:9`, or `21:9`), and automatic resolution degradation (`4K → 2K → 1K → default`) if a higher size fails.
+5. **Verify against original (with feedback retry)**: Sends both the original and generated images to `GEMINI_TEXT_MODEL` to verify that no Chinese text remains and all major UI elements, panels, diagrams, and information are preserved. If verification rejects the image, the processor feeds the failure reason back into `GEMINI_IMAGE_MODEL` for **1 regeneration retry**; if it still fails, it keeps the original.
+6. **Upload & replace**: Uploads the verified image to GCS (with a 60-second timeout) at `devto-images/<articleID>/<first-16-hex-of-sha256>-en.<ext>`, replaces all occurrences of the original URL in the markdown with the public GCS URL (`https://storage.googleapis.com/<bucket>/...`), prints a per-article image stats summary, and then proceeds to translate the article body.
 
 Failure on any individual image only prints a warning and keeps the original image URL — it never aborts translation or publishing of the article.
 
@@ -292,7 +292,7 @@ Failure on any individual image only prints a warning and keeps the original ima
 
 ### Tuning & Cost Notes
 
-- **Threshold tuning (`IMAGE_MAX_CHINESE_CHARS`)**: The default of `60` is conservative to avoid garbled text. For UI screenshots with moderate labels, raising it to `100`–`150` works well, though occasional minor typos may appear.
+- **Threshold tuning (`IMAGE_MAX_CHINESE_CHARS`)**: The default of `120` works well for most UI screenshots and diagrams. Raise it further or set `IMAGE_MAX_CHINESE_CHARS=0` to disable the character-count limit completely.
 - **API cost and latency**: Every image that contains Chinese text (and is within the threshold) makes **at least 3 Gemini API calls** — detection, image generation, and verification — which adds both latency and API usage per image.
 
 ## Frontmatter Handling
@@ -406,7 +406,7 @@ gcloud storage buckets add-iam-policy-binding gs://YOUR_BUCKET_NAME \
 
 ### All images are skipped (`too much text`)
 
-Check `IMAGE_MAX_CHINESE_CHARS` (default `60`). If your posts contain UI screenshots with more labels, try raising it to `100`–`150`.
+Check `IMAGE_MAX_CHINESE_CHARS` (default `120`). Set a higher value or `0` (unlimited) if your posts contain text-heavy UI screenshots or diagrams.
 
 ### "API request failed with status 422"
 
