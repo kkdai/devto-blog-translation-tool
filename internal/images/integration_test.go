@@ -16,10 +16,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"image"
-	"image/color"
 	"image/png"
 	"io"
-	"math/rand"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -221,21 +219,26 @@ func happy(out []byte) func(int, gemReq) gemResp {
 
 // ---------- fixtures ----------
 
-func pngBytes(t *testing.T, w, h int, noisy bool) []byte {
+func pngBytes(t *testing.T, w, h int, uncompressed bool) []byte {
 	t.Helper()
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
-	rng := rand.New(rand.NewSource(1))
+	pix := img.Pix
 	for y := 0; y < h; y++ {
+		row := y * img.Stride
 		for x := 0; x < w; x++ {
-			if noisy {
-				img.SetRGBA(x, y, color.RGBA{uint8(rng.Intn(256)), uint8(rng.Intn(256)), uint8(rng.Intn(256)), 255})
-			} else {
-				img.SetRGBA(x, y, color.RGBA{uint8(x), uint8(y), 128, 255})
-			}
+			off := row + x*4
+			pix[off] = uint8(x)
+			pix[off+1] = uint8(y)
+			pix[off+2] = 128
+			pix[off+3] = 255
 		}
 	}
 	var buf bytes.Buffer
-	enc := png.Encoder{CompressionLevel: png.BestSpeed}
+	level := png.BestSpeed
+	if uncompressed {
+		level = png.NoCompression
+	}
+	enc := png.Encoder{CompressionLevel: level}
 	if err := enc.Encode(&buf, img); err != nil {
 		t.Fatal(err)
 	}
@@ -302,6 +305,9 @@ func newProcessor(t *testing.T, up *fakeUploader) *images.Processor {
 	if err != nil {
 		t.Fatalf("gemini.NewClient: %v", err)
 	}
+	c.SetSleepFunc(func(ctx context.Context, _ time.Duration) error {
+		return ctx.Err()
+	})
 	return images.NewProcessor(c, c, c, up)
 }
 
@@ -665,7 +671,7 @@ func TestIntegration_VerifyFailsTwice_KeepsOriginal(t *testing.T) {
 // ---------- scenario 6: large image preprocessing / payload control ----------
 
 func TestIntegration_LargeImagePayloadControlled(t *testing.T) {
-	big := pngBytes(t, 2800, 1800, true) // incompressible noise, ~15MB
+	big := pngBytes(t, 2400, 1600, true) // uncompressed PNG, ~15MB
 	if len(big) < 10*1024*1024 {
 		t.Fatalf("fixture too small (%d bytes) to be meaningful", len(big))
 	}
